@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+.venv*/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.log
+
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+.jwt_secret
+*credentials*.json
+*service-account*.json
+
+# Runtime Data & Model Weights (never commit large weights or user DBs)
+/runtime/
+/models/
+/logs/
+/pids/
+/uploads/
+/voices/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.gguf
+*.onnx
+*.engine
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.wav
+*.mp3
+*.aiff
+*.flac
+lancedb/
+
+# OS / Editor
+.DS_Store
+._*
+.vscode/
+.idea/
+.claude/
