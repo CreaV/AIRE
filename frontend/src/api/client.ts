@@ -15,7 +15,19 @@ export async function apiFetch<T = any>(path: string, init: RequestInit = {}): P
     let msg = `请求失败 (${res.status})`;
     try {
       const err = await res.json();
-      msg = err.detail || err.message || msg;
+      if (Array.isArray(err.detail)) {
+        msg = err.detail
+          .map((d: any) => {
+            if (typeof d === "string") return d;
+            const loc = Array.isArray(d?.loc) ? d.loc.slice(1).join(".") : "";
+            return `${loc || "参数"}: ${d?.msg || JSON.stringify(d)}`;
+          })
+          .join("；");
+      } else if (typeof err.detail === "string" && err.detail) {
+        msg = err.detail;
+      } else if (typeof err.message === "string" && err.message) {
+        msg = err.message;
+      }
     } catch {
       // ignore
     }

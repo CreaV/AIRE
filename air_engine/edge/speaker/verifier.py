@@ -94,7 +94,10 @@ class SpeakerVerifier:
 
         extractor = self._get_extractor()
         pcm_audio = b"".join(audio_chunks)
-        samples = np.frombuffer(pcm_audio, dtype=np.int16).astype(np.float32) / 32768.0
+        usable = len(pcm_audio) & ~1
+        if usable == 0:
+            return []
+        samples = np.frombuffer(pcm_audio[:usable], dtype=np.int16).astype(np.float32) / 32768.0
         stream = extractor.create_stream()
         stream.accept_waveform(sample_rate, samples)
         stream.input_finished()
@@ -140,7 +143,9 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
 
 
 def save_profile(path: str, embedding: list[float]) -> None:
-    Path(path).write_text(json.dumps({"dim": len(embedding), "embedding": list(embedding)}))
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps({"dim": len(embedding), "embedding": list(embedding)}))
 
 
 def load_profile(path: str) -> list[float] | None:

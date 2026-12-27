@@ -43,6 +43,9 @@ torch.backends.cudnn.benchmark = False
 _model: Any = None
 _engine_desc: str = "loading"
 _infer_lock = asyncio.Lock()
+_vram_cache_mb: float = 0.0
+_vram_cache_ts: float = 0.0
+_VRAM_CACHE_TTL_SEC: float = 5.0
 
 # Punctuation cleaner for filler/backchannel & incomplete-clause checks
 _PUNCT_RE = re.compile(r"[\s。？！，、,.!?;；:：…~～\-—·\"'“”‘’()（）]+")
@@ -82,6 +85,17 @@ def _proc_vram_mb() -> float:
     if torch.cuda.is_available():
         return round(torch.cuda.memory_reserved() / 1024 / 1024, 1)
     return 0.0
+
+
+async def _get_vram_mb_cached() -> float:
+    global _vram_cache_mb, _vram_cache_ts
+    now = time.monotonic()
+    if _vram_cache_ts > 0.0 and (now - _vram_cache_ts) < _VRAM_CACHE_TTL_SEC:
+        return _vram_cache_mb
+    val = await asyncio.to_thread(_proc_vram_mb)
+    _vram_cache_mb = val
+    _vram_cache_ts = time.monotonic()
+    return val
 
 
 class ExampleIn(BaseModel):
@@ -264,8 +278,9 @@ def _has_interrupt_command(raw_text: str) -> bool:
 
 def _build_voice_queries(req: VoiceEvaluateRequest) -> tuple[str, list[QueryIn]]:
     queries: list[QueryIn] = []
+    partial = (req.user_partial or "")[-400:]
     if req.mode == "speaking":
-        state = f"AI说: {req.ai_spoken[-160:]}\n用户插话: {req.user_partial}"
+        state = f"AI说: {req.ai_spoken[-160:]}\n用户插话: {partial}"
         queries.append(
             QueryIn(
                 id="barge_in",
@@ -289,7 +304,7 @@ def _build_voice_queries(req: VoiceEvaluateRequest) -> tuple[str, list[QueryIn]]
         return state, queries
 
     hist = f"上文: {req.recent_history[-200:]}\n" if req.recent_history else ""
-    state = f"{hist}用户: {req.user_partial}\n静音: {req.silence_ms}ms"
+    state = f"{hist}用户: {partial}\n静音: {req.silence_ms}ms"
     if req.pending_confirm:
         state += f"\n待确认: {req.pending_confirm_desc[:120]}"
 
@@ -387,7 +402,7 @@ app = FastAPI(title="Local Jev System-1 Decision Service", lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    vram_mb = _proc_vram_mb()
+    vram_mb = await _get_vram_mb_cached()
     return {
         "status": "ok" if _model is not None else "loading",
         "engine": _engine_desc,
@@ -425,15 +440,16 @@ async def voice_evaluate(req: VoiceEvaluateRequest):
     remapped = [_remap_decision(d) for d in raw_decisions]
     by_id = {d["id"]: d for d in remapped}
     resolved: dict[str, Any] = {}
+    partial = (req.user_partial or "")[-400:]
 
     if req.mode == "speaking":
         barge = by_id["barge_in"]
         p_yield = barge["probabilities"].get("YIELD", 0.0)
         # Pure backchannels during AI speech should almost never interrupt playback;
         # explicit interrupt commands ("停一下/等一下/换个话题") yield snappily!
-        if _is_pure_backchannel(req.user_partial):
+        if _is_pure_backchannel(partial):
             threshold = 0.88
-        elif _has_interrupt_command(req.user_partial):
+        elif _has_interrupt_command(partial):
             threshold = round(0.46 - 0.16 * req.persona_barge_in_sensitivity, 3)  # ~0.37 default
         else:
             threshold = round(0.76 - 0.45 * req.persona_barge_in_sensitivity, 3)
@@ -449,7 +465,7 @@ async def voice_evaluate(req: VoiceEvaluateRequest):
         engage_d = by_id.get("engage")
         p_ignore = engage_d["probabilities"].get("IGNORE", 0.0) if engage_d else 0.0
 
-        stripped = req.user_partial.strip()
+        stripped = partial.strip()
         cleaned = _PUNCT_RE.sub("", stripped)
         ai_asked = _last_ai_asked_question(req.recent_history)
         pure_filler = _is_pure_backchannel(stripped)

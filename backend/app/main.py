@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import secrets
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, HTTPException, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,6 +18,8 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from app.agent.gemini_native import close_shared_ipv4_client
+from app.agent.loop import close_local_llm_http_client
 from app.auth.router import router as auth_router
 from app.auth.security import get_ws_user
 from app.config import settings
@@ -48,14 +51,18 @@ async def lifespan(_app: FastAPI):
                 await refresh_mcp_server_cache(db, srv)
     except Exception as exc:
         print(f"[AIRE] MCP warmup warning: {exc}", flush=True)
-    yield
+    try:
+        yield
+    finally:
+        await close_shared_ipv4_client()
+        await close_local_llm_http_client()
 
 
 app = FastAPI(title="AIRE · Full-Duplex Embodied Voice AI Platform", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -91,11 +98,21 @@ async def ws_edge(websocket: WebSocket):
     async with AsyncSessionLocal() as db:
         user = await get_ws_user(websocket, db)
         if not user:
-            # Optional static edge token or local LAN trusted fallback to primary admin user
-            edge_tok = websocket.query_params.get("edge_token") or websocket.headers.get("x-aire-edge-token") or ""
-            if settings.edge_api_token and edge_tok != settings.edge_api_token:
-                await websocket.close(code=4401, reason="Invalid edge token")
-                return
+            edge_tok = (
+                websocket.query_params.get("edge_token")
+                or websocket.headers.get("x-aire-edge-token")
+                or ""
+            ).strip()
+            if settings.edge_api_token:
+                if not edge_tok or not secrets.compare_digest(edge_tok, settings.edge_api_token):
+                    await websocket.close(code=4401, reason="Invalid edge token")
+                    return
+            else:
+                client_host = websocket.client.host if websocket.client else ""
+                is_loopback = client_host in ("127.0.0.1", "::1", "localhost", "testclient")
+                if not is_loopback and not settings.allow_unauthenticated_lan_edge:
+                    await websocket.close(code=4401, reason="Edge authentication required")
+                    return
             user = (
                 await db.execute(select(User).where(User.is_active.is_(True)).order_by(User.created_at.asc()).limit(1))
             ).scalar_one_or_none()
@@ -113,10 +130,11 @@ if (_dist / "assets").exists():
 
 @app.get("/{full_path:path}")
 async def serve_spa(full_path: str):
-    if full_path.startswith("api/") or full_path.startswith("ws/"):
-        return {"detail": "Not Found"}
+    if full_path in ("api", "ws") or full_path.startswith(("api/", "ws/")):
+        raise HTTPException(status_code=404, detail="Not Found")
+    dist_resolved = _dist.resolve()
     candidate = (_dist / full_path).resolve()
-    if full_path and str(candidate).startswith(str(_dist.resolve())) and candidate.is_file():
+    if full_path and candidate.is_relative_to(dist_resolved) and candidate.is_file():
         media_type = "application/javascript" if candidate.suffix == ".js" else None
         return FileResponse(str(candidate), media_type=media_type)
     index_html = _dist / "index.html"

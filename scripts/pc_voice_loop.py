@@ -4,8 +4,14 @@ import argparse
 import asyncio
 import base64
 import os
+import sys
 import time
+from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from air_engine.common.asr import AsrResult
 from air_engine.common.env import load_env_file
@@ -25,6 +31,22 @@ from air_engine.edge.wake import (
 )
 
 
+def _resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
+    usable = len(pcm) & ~1
+    if usable == 0:
+        return b""
+    pcm = pcm[:usable]
+    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return pcm
+    import numpy as np
+
+    from air_engine.edge.tts.sherpa_onnx_tts import _float32_samples_to_pcm16, _resample
+
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    resampled = _resample(samples, src_rate, dst_rate)
+    return _float32_samples_to_pcm16(resampled)
+
+
 class DevHomeDeviceRuntime(HomeDeviceRuntime):
     def __init__(
         self,
@@ -34,19 +56,29 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         cloud_idle_seconds: float = 1.5,
         cloud_reply_timeout_seconds: float = 45.0,
         audio_output: StreamingAlsaPcmOutput | None = None,
-        speak_cloud_text: bool = True,
+        speak_cloud_text: bool | None = None,
+        return_audio: bool | None = None,
         print_events: bool = True,
         print_route: bool = True,
         barge_in_enabled: bool = False,
         **kwargs,
     ) -> None:
-        super().__init__(*args, **kwargs)
+        effective_return_audio = (
+            bool(audio_output is not None) if return_audio is None else bool(return_audio)
+        )
+        merged_ctx = dict(kwargs.pop("session_context", None) or {})
+        merged_ctx.setdefault("return_audio", effective_return_audio)
+        merged_ctx.setdefault("sample_rate", kwargs.get("edge_sample_rate", 16000))
+        super().__init__(*args, session_context=merged_ctx, **kwargs)
         self.max_utterances = max_utterances
         self.post_utterance_wait_seconds = post_utterance_wait_seconds
         self.cloud_idle_seconds = cloud_idle_seconds
         self.cloud_reply_timeout_seconds = cloud_reply_timeout_seconds
         self.audio_output = audio_output
-        self.speak_cloud_text = speak_cloud_text
+        self.return_audio = effective_return_audio
+        self.speak_cloud_text = (
+            (not effective_return_audio) if speak_cloud_text is None else bool(speak_cloud_text)
+        )
         self.print_events = print_events
         self.print_route = print_route
         self.barge_in_enabled = barge_in_enabled
@@ -54,6 +86,10 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         self.cloud_audio_bytes = 0
         self.cloud_payload_started = False
         self.last_cloud_payload_at: float | None = None
+        self._turn_received_cloud_audio = False
+        self._in_tool_call = False
+        self._response_done = asyncio.Event()
+        self._finish_task: asyncio.Task | None = None
         self.done = asyncio.Event()
 
     async def handle_utterance(self, audio_chunks: list[bytes]) -> None:
@@ -61,30 +97,46 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
             return
 
         self.utterance_count += 1
+        self._response_done.clear()
+        self._turn_received_cloud_audio = False
+        self._in_tool_call = False
+        self.cloud_payload_started = False
+        self.last_cloud_payload_at = None
         print(f"[utterance] chunks={len(audio_chunks)}")
         await super().handle_utterance(audio_chunks)
         if self.max_utterances is not None and self.utterance_count >= self.max_utterances:
-            asyncio.create_task(self._finish_after_cloud_reply_window())
+            self._finish_task = asyncio.create_task(self._finish_after_cloud_reply_window())
 
     async def _finish_after_cloud_reply_window(self) -> None:
         started_at = time.monotonic()
-        await asyncio.sleep(self.post_utterance_wait_seconds)
         while True:
             now = time.monotonic()
+            if self._response_done.is_set() and self._playback_drained():
+                break
             if now - started_at >= self.cloud_reply_timeout_seconds:
                 print("[cloud:wait] reply timeout reached")
                 break
-            if self.cloud_payload_started and self.last_cloud_payload_at is not None:
+            if (
+                now - started_at >= self.post_utterance_wait_seconds
+                and self.cloud_payload_started
+                and not self._in_tool_call
+                and self.last_cloud_payload_at is not None
+            ):
                 idle_seconds = now - self.last_cloud_payload_at
                 if idle_seconds >= self.cloud_idle_seconds and self._playback_drained():
                     break
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.05)
         self.done.set()
 
     def _playback_drained(self) -> bool:
         if self.is_local_tts_busy:
             return False
         return self.audio_output is None or self.audio_output.buffered_seconds <= 0.25
+
+    async def interrupt_remote_audio(self) -> None:
+        if self.audio_output is not None:
+            await self.audio_output.abort()
+        await super().interrupt_remote_audio()
 
     async def handle_vad_frame(self, is_speech: bool) -> None:
         if self.barge_in_enabled:
@@ -123,6 +175,13 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
 
     async def handle_server_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
+        if event_type == ServerEventType.RESPONSE_CREATED:
+            self._response_done.clear()
+            self._turn_received_cloud_audio = False
+            self._in_tool_call = False
+            await super().handle_server_event(event)
+            return
+
         if event_type in {
             ServerEventType.RESPONSE_TEXT_DELTA,
             ServerEventType.RESPONSE_AUDIO_DELTA,
@@ -133,35 +192,76 @@ class DevHomeDeviceRuntime(HomeDeviceRuntime):
         if event_type == ServerEventType.RESPONSE_TEXT_DELTA:
             text = str(event.get("text", "") or "")
             print(f"[cloud:text] {text}")
-            if self.speak_cloud_text and text:
+            # Avoid double playback when cloud PCM audio is negotiated/active on this turn.
+            suppress_local_tts = self._turn_received_cloud_audio or (
+                self.return_audio and self.audio_output is not None
+            )
+            if self.speak_cloud_text and text and not suppress_local_tts:
                 # Queue playback on the runtime's speak worker so this gateway
                 # receive loop keeps handling events while TTS plays.
                 await self.speak_text(text)
+            await super().handle_server_event(event)
             return
 
         if event_type == ServerEventType.TOOL_CALL:
+            self._in_tool_call = True
+            self.last_cloud_payload_at = time.monotonic()
             print(f"[cloud:tool] {event.get('tool_calls', [])}")
             return
 
         if event_type == ServerEventType.TOOL_RESULT:
-            print(f"[cloud:tool_result] {event.get('tool_results', [])}")
+            self._in_tool_call = False
+            self.last_cloud_payload_at = time.monotonic()
+            results = event.get("tool_results")
+            if results is None and ("tool_name" in event or "result" in event):
+                results = [
+                    {
+                        "name": event.get("tool_name"),
+                        "status": event.get("status", "ok"),
+                        "result": event.get("result"),
+                    }
+                ]
+            print(f"[cloud:tool_result] {results or []}")
             return
 
-        if event_type == ServerEventType.ERROR:
+        if event_type == ServerEventType.RESPONSE_DONE:
+            self._in_tool_call = False
+            self.cloud_payload_started = True
+            self.last_cloud_payload_at = time.monotonic()
+            await super().handle_server_event(event)
+            self._response_done.set()
+            if self.print_events:
+                print(f"[cloud:done] {event.get('response_id', '')}")
+            return
+
+        if event_type in (ServerEventType.ERROR, "server.error"):
+            self._in_tool_call = False
+            self.cloud_payload_started = True
+            self.last_cloud_payload_at = time.monotonic()
             print(f"[cloud:error] {event.get('error', event)}")
+            await super().handle_server_event({"type": ServerEventType.ERROR, **event})
+            self._response_done.set()
             return
 
         if event_type == ServerEventType.RESPONSE_AUDIO_DELTA:
+            self._turn_received_cloud_audio = True
             audio = event.get("audio")
             if isinstance(audio, str) and self.audio_output is not None:
-                pcm = base64.b64decode(audio)
-                self.cloud_audio_bytes += len(pcm)
-                if self.cloud_audio_bytes == len(pcm):
-                    print("[cloud:audio] first chunk")
-                try:
-                    await self.audio_output.write(pcm)
-                except (BrokenPipeError, ConnectionResetError) as exc:
-                    print(f"[audio:error] playback pipe closed: {exc}")
+                raw_pcm = base64.b64decode(audio)
+                src_rate = int(event.get("sample_rate") or 24000)
+                pcm = _resample_pcm16(raw_pcm, src_rate, self.audio_output.sample_rate)
+                if pcm:
+                    self.cloud_audio_bytes += len(pcm)
+                    if self.cloud_audio_bytes == len(pcm):
+                        print("[cloud:audio] first chunk")
+                    try:
+                        await self.audio_output.write(pcm)
+                    except (BrokenPipeError, ConnectionResetError) as exc:
+                        print(f"[audio:error] playback pipe closed: {exc}")
+                # Direct playback consumes PCM immediately; skip redundant jitter_buffer.push.
+                self.wake_session.touch()
+                self._is_playing_remote_audio = True
+                return
             await super().handle_server_event(event)
             return
 
@@ -254,7 +354,9 @@ async def main() -> None:
         cloud_idle_seconds=args.cloud_idle_seconds,
         cloud_reply_timeout_seconds=args.cloud_reply_timeout_seconds,
         audio_output=output,
+        return_audio=args.play_cloud_audio,
         speak_cloud_text=args.speak_cloud_text,
+        edge_token=args.edge_token,
         print_events=not args.quiet_cloud_events,
         print_route=not args.quiet_route,
         barge_in_enabled=args.barge_in,
@@ -305,6 +407,8 @@ async def main() -> None:
         done_task.cancel()
         if timeout_task:
             timeout_task.cancel()
+        if runtime._finish_task and not runtime._finish_task.done():
+            runtime._finish_task.cancel()
         await runtime.gateway.close()
         await mic.close()
         if output:
@@ -399,7 +503,10 @@ def build_tts(args: argparse.Namespace):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the edge voice loop on this PC.")
-    parser.add_argument("--input-device", default="plughw:CARD=USB,DEV=0")
+    parser.add_argument(
+        "--input-device",
+        default=os.getenv("AIRE_AUDIO_INPUT_DEVICE", "default"),
+    )
     parser.add_argument("--output-device", default="default")
     parser.add_argument("--output-sample-rate", type=int, default=24000)
     parser.add_argument("--sample-rate", type=int, default=16000)
@@ -422,6 +529,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cloud-reply-timeout-seconds", type=float, default=45.0)
     parser.add_argument("--max-seconds", type=float, default=None)
     parser.add_argument("--gateway-url", default="ws://127.0.0.1:8000/ws/edge")
+    parser.add_argument("--edge-token", default=os.getenv("EDGE_API_TOKEN"))
     parser.add_argument("--no-cloud-fallback", action="store_true")
     parser.add_argument("--play-cloud-audio", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--edge-tts", choices=["console", "sherpa-onnx"], default="console")
@@ -431,7 +539,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Resample edge TTS to this rate (e.g. 48000 for Jabra USB).",
     )
-    parser.add_argument("--speak-cloud-text", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--speak-cloud-text", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--quiet-cloud-events", action="store_true")
     parser.add_argument("--quiet-route", action="store_true")
     parser.add_argument("--barge-in", action=argparse.BooleanOptionalAction, default=False)
@@ -464,6 +572,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--porcupine-keyword", action="append", default=[])
     args = parser.parse_args()
 
+    if args.speak_cloud_text is None:
+        args.speak_cloud_text = not args.play_cloud_audio
     if not args.manual_wake and args.wake_mode == "manual":
         args.wake_mode = "disabled"
     if args.conversation_mode == "single" and args.max_utterances is None:

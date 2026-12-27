@@ -11,6 +11,8 @@ from bs4 import BeautifulSoup
 from docx import Document as DocxDocument
 from pypdf import PdfReader
 
+from app.security_ssrf import fetch_url_safe
+
 
 def extract_text_from_file(file_path: Path, filename: str) -> str:
     ext = Path(filename).suffix.lower()
@@ -45,9 +47,12 @@ def extract_text_from_file(file_path: Path, filename: str) -> str:
 
 
 async def extract_text_from_url(url: str) -> tuple[str, str]:
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-        r = await client.get(
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        r = await fetch_url_safe(
+            client,
+            "GET",
             url,
+            allow_private=False,
             headers={"User-Agent": "AIRE-KB-Bot/1.0"},
         )
         r.raise_for_status()

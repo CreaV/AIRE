@@ -15,6 +15,7 @@ import math
 import os
 import re
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -49,11 +50,18 @@ SMART_TURN_THREADS = int(os.getenv("SMART_TURN_THREADS", "4"))
 _ort_session: Optional[ort.InferenceSession] = None
 _feature_extractor: Optional[WhisperFeatureExtractor] = None
 _speaker_extractor: Any = None
-_speaker_profiles_cache: dict[str, list[float]] = {}
-_dynamic_session_profiles: dict[str, list[float]] = {}
+_speaker_profiles_cache: OrderedDict[str, list[float]] = OrderedDict()
+_speaker_profiles_mtime: dict[str, float] = {}
+_dynamic_session_profiles: OrderedDict[str, list[float]] = OrderedDict()
+_dynamic_session_ts: dict[str, float] = {}
 _http_client: Optional[httpx.AsyncClient] = None
 _audio_lock = asyncio.Lock()
 _speaker_lock = asyncio.Lock()
+
+MAX_AUDIO_BODY_BYTES = 15 * 1024 * 1024  # 15 MB
+SPEAKER_CACHE_MAX = 512
+DYNAMIC_PROFILES_MAX = 1024
+DYNAMIC_PROFILES_TTL_SEC = 7200.0  # 2 hours
 
 _PUNCT_RE = re.compile(r"[\s。？！，、,.!?;；:：…~～\-—·\"'“”‘’()（）]+")
 
@@ -230,13 +238,29 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
     return float(np.dot(va, vb) / (na * nb))
 
 
+def _validate_sample_rate(sample_rate: int) -> int:
+    sr = int(sample_rate)
+    if not (8000 <= sr <= 96000):
+        raise HTTPException(status_code=400, detail="sample_rate must be between 8000 and 96000")
+    return sr
+
+
+def _validate_body_size(raw: bytes) -> None:
+    if len(raw) > MAX_AUDIO_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Audio payload exceeds 15MB limit")
+
+
 def _decode_audio_to_16k(raw: bytes, sample_rate: int = 16000) -> np.ndarray:
     """Accept either WAV bytes or raw int16 mono PCM bytes and return 16kHz float32 [-1, 1]."""
+    if not (8000 <= int(sample_rate) <= 96000):
+        raise ValueError(f"sample_rate out of range [8000, 96000]: {sample_rate}")
     if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
         arr, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=False)
         if arr.ndim > 1:
             arr = arr.mean(axis=1)
         sample_rate = int(sr)
+        if not (8000 <= sample_rate <= 96000):
+            raise ValueError(f"WAV sample_rate out of range [8000, 96000]: {sample_rate}")
     else:
         if len(raw) % 2 == 1:
             raw = raw[:-1]
@@ -266,18 +290,48 @@ def _safe_user_key(user_id: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_\-]", "_", user_id or "default")[:64]
 
 
+def _prune_dynamic_profiles(now: Optional[float] = None) -> None:
+    ts = now if now is not None else time.monotonic()
+    # Clean timestamps for externally cleared entries
+    for k in list(_dynamic_session_ts.keys()):
+        if k not in _dynamic_session_profiles:
+            _dynamic_session_ts.pop(k, None)
+    # Expire entries past TTL
+    for k in list(_dynamic_session_profiles.keys()):
+        last_seen = _dynamic_session_ts.get(k, ts)
+        if (ts - last_seen) > DYNAMIC_PROFILES_TTL_SEC:
+            _dynamic_session_profiles.pop(k, None)
+            _dynamic_session_ts.pop(k, None)
+    # Enforce LRU cap
+    while len(_dynamic_session_profiles) > DYNAMIC_PROFILES_MAX:
+        evicted_k, _ = _dynamic_session_profiles.popitem(last=False)
+        _dynamic_session_ts.pop(evicted_k, None)
+
+
 def _load_enrolled_profile(user_id: str) -> Optional[list[float]]:
     key = _safe_user_key(user_id)
-    if key in _speaker_profiles_cache:
-        return _speaker_profiles_cache[key]
     p = SPEAKER_PROFILES_DIR / f"{key}.json"
     if not p.exists():
+        _speaker_profiles_cache.pop(key, None)
+        _speaker_profiles_mtime.pop(key, None)
         return None
+    try:
+        mtime = p.stat().st_mtime
+    except OSError:
+        return None
+    if key in _speaker_profiles_cache and _speaker_profiles_mtime.get(key) == mtime:
+        _speaker_profiles_cache.move_to_end(key)
+        return _speaker_profiles_cache[key]
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         emb = [float(x) for x in data.get("embedding", [])]
         if emb:
             _speaker_profiles_cache[key] = emb
+            _speaker_profiles_cache.move_to_end(key)
+            _speaker_profiles_mtime[key] = mtime
+            while len(_speaker_profiles_cache) > SPEAKER_CACHE_MAX:
+                old_k, _ = _speaker_profiles_cache.popitem(last=False)
+                _speaker_profiles_mtime.pop(old_k, None)
             return emb
     except Exception:
         pass
@@ -338,14 +392,35 @@ async def _qwen_classify(
     probs: dict[str, float] = {lbl: 0.0 for lbl in allowed_labels}
     lp_content = (choice.get("logprobs") or {}).get("content") or []
     if lp_content and lp_content[0].get("top_logprobs"):
+        first_chosen = (lp_content[0].get("token") or "").strip().upper()
+        next_top = (lp_content[1].get("top_logprobs") or []) if len(lp_content) >= 2 else []
         for item in lp_content[0]["top_logprobs"]:
             tok = (item.get("token") or "").strip().upper()
             if not tok:
                 continue
             p = math.exp(float(item.get("logprob", -20.0)))
-            for lbl in allowed_labels:
-                if lbl.startswith(tok):
-                    probs[lbl] = max(probs[lbl], p)
+            if tok in probs:
+                probs[tok] = max(probs[tok], p)
+                continue
+            matches = [lbl for lbl in allowed_labels if lbl.startswith(tok)]
+            if len(matches) == 1:
+                probs[matches[0]] = max(probs[matches[0]], p)
+            elif len(matches) > 1:
+                # Ambiguous prefix (e.g. "C" for both "CHAT" and "CANCEL"): disambiguate via 2nd token or pred
+                disambiguated = False
+                if tok == first_chosen and next_top:
+                    for item2 in next_top:
+                        tok2 = (item2.get("token") or "").strip().upper()
+                        if not tok2:
+                            continue
+                        combined = tok + tok2
+                        sub_matches = [lbl for lbl in matches if lbl.startswith(combined)]
+                        if len(sub_matches) == 1:
+                            p2 = math.exp(float(item2.get("logprob", -20.0)))
+                            probs[sub_matches[0]] = max(probs[sub_matches[0]], p * p2)
+                            disambiguated = True
+                if not disambiguated and pred in matches:
+                    probs[pred] = max(probs[pred], p)
     total = sum(probs.values())
     if total > 0:
         probs = {k: round(v / total, 4) for k, v in probs.items()}
@@ -438,13 +513,18 @@ async def health():
 
 @app.post("/v1/audio/turn_end")
 async def audio_turn_end(request: Request, sample_rate: int = 16000):
+    sr = _validate_sample_rate(sample_rate)
     if _ort_session is None:
         return {"complete": True, "probability": 0.5, "latency_ms": 0.0, "model": "unavailable"}
     raw = await request.body()
+    _validate_body_size(raw)
     if len(raw) < 640:
         return {"complete": False, "probability": 0.0, "latency_ms": 0.0}
     t0 = time.perf_counter()
-    audio = _decode_audio_to_16k(raw, sample_rate=sample_rate)
+    try:
+        audio = await asyncio.to_thread(_decode_audio_to_16k, raw, sr)
+    except (sf.LibsndfileError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid audio payload: {exc}") from exc
     async with _audio_lock:
         prob = await asyncio.to_thread(_predict_smart_turn_sync, audio)
     return {
@@ -468,13 +548,18 @@ async def speaker_status(user_id: str):
 
 @app.post("/v1/speaker/enroll")
 async def speaker_enroll(request: Request, user_id: str = "default", sample_rate: int = 16000):
+    sr = _validate_sample_rate(sample_rate)
     if _speaker_extractor is None:
         raise HTTPException(status_code=503, detail="Speaker verification ONNX model not loaded")
     raw = await request.body()
+    _validate_body_size(raw)
     if len(raw) < 3200:
         raise HTTPException(status_code=400, detail="声纹样本过短，请录制至少 2-5 秒清晰人声")
     t0 = time.perf_counter()
-    audio = _decode_audio_to_16k(raw, sample_rate=sample_rate)
+    try:
+        audio = await asyncio.to_thread(_decode_audio_to_16k, raw, sr)
+    except (sf.LibsndfileError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"无法解析音频文件: {exc}") from exc
     async with _speaker_lock:
         emb = await asyncio.to_thread(_extract_speaker_embedding_sync, audio)
     if not emb:
@@ -496,6 +581,14 @@ async def speaker_enroll(request: Request, user_id: str = "default", sample_rate
         encoding="utf-8",
     )
     _speaker_profiles_cache[key] = emb
+    _speaker_profiles_cache.move_to_end(key)
+    try:
+        _speaker_profiles_mtime[key] = out_path.stat().st_mtime
+    except OSError:
+        pass
+    while len(_speaker_profiles_cache) > SPEAKER_CACHE_MAX:
+        old_k, _ = _speaker_profiles_cache.popitem(last=False)
+        _speaker_profiles_mtime.pop(old_k, None)
     return {
         "ok": True,
         "user_id": user_id,
@@ -509,6 +602,7 @@ async def speaker_enroll(request: Request, user_id: str = "default", sample_rate
 async def speaker_delete(user_id: str):
     key = _safe_user_key(user_id)
     _speaker_profiles_cache.pop(key, None)
+    _speaker_profiles_mtime.pop(key, None)
     p = SPEAKER_PROFILES_DIR / f"{key}.json"
     removed = p.exists()
     p.unlink(missing_ok=True)
@@ -518,6 +612,7 @@ async def speaker_delete(user_id: str):
 @app.post("/v1/speaker/reset_dynamic")
 async def speaker_reset_dynamic(session_id: str):
     _dynamic_session_profiles.pop(session_id, None)
+    _dynamic_session_ts.pop(session_id, None)
     return {"ok": True, "session_id": session_id}
 
 
@@ -531,11 +626,16 @@ async def speaker_verify(
     sample_rate: int = 16000,
 ):
     """Verify speaker identity against static enrolled voiceprint or dynamic primary-speaker lock."""
+    sr = _validate_sample_rate(sample_rate)
     if mode == "off" or _speaker_extractor is None:
         return {"accepted": True, "similarity": 1.0, "mode": mode, "reason": "disabled", "latency_ms": 0.0}
 
     raw = await request.body()
-    audio = _decode_audio_to_16k(raw, sample_rate=sample_rate)
+    _validate_body_size(raw)
+    try:
+        audio = await asyncio.to_thread(_decode_audio_to_16k, raw, sr)
+    except (sf.LibsndfileError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid audio payload: {exc}") from exc
     # Require >= 0.45s audio for stable ERes2Net speaker embedding; pass shorter utterances gracefully
     if audio.size < 7200:
         return {"accepted": True, "similarity": 1.0, "mode": mode, "reason": "too_short", "latency_ms": 0.0}
@@ -561,10 +661,15 @@ async def speaker_verify(
             "latency_ms": ms,
         }
 
-    # Dynamic primary-speaker lock (ported from AIRE SpeakerVerifier)
+    # Dynamic primary-speaker lock (ported from AIRE SpeakerVerifier) with LRU/TTL bounds
+    now = time.monotonic()
+    _prune_dynamic_profiles(now)
     skey = session_id or _safe_user_key(user_id)
     if skey not in _dynamic_session_profiles:
         _dynamic_session_profiles[skey] = emb
+        _dynamic_session_profiles.move_to_end(skey)
+        _dynamic_session_ts[skey] = now
+        _prune_dynamic_profiles(now)
         return {
             "accepted": True,
             "similarity": 1.0,
@@ -573,6 +678,8 @@ async def speaker_verify(
             "reason": "locked_primary_speaker",
             "latency_ms": ms,
         }
+    _dynamic_session_profiles.move_to_end(skey)
+    _dynamic_session_ts[skey] = now
     sim = round(_cosine_similarity(emb, _dynamic_session_profiles[skey]), 4)
     return {
         "accepted": sim >= threshold,
@@ -587,7 +694,7 @@ async def speaker_verify(
 @app.post("/v1/voice/evaluate")
 async def voice_evaluate(req: VoiceEvaluateRequest):
     t0 = time.perf_counter()
-    stripped = req.user_partial.strip()
+    stripped = (req.user_partial or "")[-400:].strip()
     cleaned = _PUNCT_RE.sub("", stripped)
     resolved: dict[str, Any] = {}
     raw_entries: list[dict[str, Any]] = []
@@ -712,6 +819,18 @@ async def voice_evaluate(req: VoiceEvaluateRequest):
     max_wait_ms = int(1250 + 850 * patience + (550 if hesitating else 0))
 
     if req.pending_confirm:
+        if req.silence_ms < 380:
+            resolved["turn"] = "WAIT"
+            resolved["engage"] = "PENDING_CONFIRM"
+            resolved["route"] = "FAST_CHAT"
+            raw_entries.append({"id": "confirm", "choice": "WAIT", "probabilities": {"WAIT": 1.0}})
+            return {
+                "mode": req.mode,
+                "resolved": resolved,
+                "raw": raw_entries,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "model": "confirm-silence-guard",
+            }
         try:
             u_prompt = f"待确认操作: {req.pending_confirm_desc[:120]} | 用户说: {stripped}"
             c_pred, c_probs = await _qwen_classify(
@@ -804,7 +923,11 @@ async def voice_evaluate(req: VoiceEvaluateRequest):
     p_ignore = probs.get("IGNORE", 0.0)
     audio_p = req.audio_turn_prob
 
-    if pred == "IGNORE" and not ai_asked and (not stripped.endswith(("？", "?")) or p_ignore >= 0.72):
+    allow_ignore = pred == "IGNORE" and (
+        (not ai_asked and (not stripped.endswith(("？", "?")) or p_ignore >= 0.72))
+        or (ai_asked and (not pure_filler) and len(cleaned) > 4 and p_ignore >= 0.75)
+    )
+    if allow_ignore:
         if req.silence_ms >= 460 or p_ignore >= 0.80:
             resolved["turn"] = "IGNORE"
             resolved["engage"] = "IGNORE"

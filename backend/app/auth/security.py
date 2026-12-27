@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from urllib.parse import urlparse
 
 import bcrypt
 import jwt
@@ -22,11 +24,19 @@ def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
+async def hash_password_async(password: str) -> str:
+    return await asyncio.to_thread(hash_password, password)
+
+
 def verify_password(password: str, password_hash: str) -> bool:
     try:
         return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
     except Exception:
         return False
+
+
+async def verify_password_async(password: str, password_hash: str) -> bool:
+    return await asyncio.to_thread(verify_password, password, password_hash)
 
 
 def create_access_token(user: User) -> str:
@@ -81,6 +91,32 @@ async def get_admin_user(user: User = Depends(get_current_user)) -> User:
     return user
 
 
+def _is_ws_origin_allowed(websocket: WebSocket) -> bool:
+    """Validate browser Origin header on cookie-authenticated WebSockets to block CSWSH."""
+    origin = (websocket.headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    if origin in settings.cors_origins:
+        return True
+    host_hdr = (websocket.headers.get("host") or "").strip().lower()
+    if host_hdr:
+        parsed = urlparse(origin)
+        if parsed.scheme in ("http", "https") and (parsed.netloc or "").lower() == host_hdr:
+            return True
+    return False
+
+
 async def get_ws_user(websocket: WebSocket, db: AsyncSession) -> Optional[User]:
-    token = websocket.cookies.get(COOKIE_NAME) or websocket.query_params.get("token")
-    return await _resolve_user_from_token(token, db)
+    explicit_token = websocket.query_params.get("token")
+    auth_hdr = websocket.headers.get("authorization") or ""
+    if not explicit_token and auth_hdr.lower().startswith("bearer "):
+        explicit_token = auth_hdr[7:].strip()
+    if explicit_token:
+        return await _resolve_user_from_token(explicit_token, db)
+
+    cookie_token = websocket.cookies.get(COOKIE_NAME)
+    if not cookie_token:
+        return None
+    if not _is_ws_origin_allowed(websocket):
+        return None
+    return await _resolve_user_from_token(cookie_token, db)

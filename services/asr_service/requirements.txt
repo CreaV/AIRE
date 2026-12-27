@@ -1,0 +1,11 @@
+# AIRE Qwen3-ASR-0.6B Microservice Dependencies
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.12
+numpy>=1.26.0
+scipy>=1.13.0
+soundfile>=0.12.1
+torch>=2.4.0
+transformers>=4.48.0
+qwen-asr>=0.0.6
+torchao>=0.7.0

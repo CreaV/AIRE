@@ -124,15 +124,15 @@ cd frontend && npm install && npm run build && cd ..
 ### 4. 连接硬件语音端 / 机器人 CLI
 
 ```bash
-# 硬件麦克风全双工语音循环（默认连接 ws://127.0.0.1:8000/ws/edge）
-PYTHONPATH=. python scripts/pc_voice_loop.py --wake-mode always --asr sherpa-onnx --vad silero
+# 硬件麦克风全双工语音循环（默认连接 ws://127.0.0.1:8000/ws/edge；需在 .env 配置 SHERPA_ONNX_* 模型路径）
+python scripts/pc_voice_loop.py --wake-mode always --asr sherpa-onnx --vad silero
 
-# 命令行录制边缘声纹档案
-PYTHONPATH=. python scripts/pc_enroll_speaker.py
+# 命令行录制边缘声纹档案（可选 --server-url http://127.0.0.1:8000 同步上传至 TurnGate）
+python scripts/pc_enroll_speaker.py
 
-# MentorPi 机器人直控与 VLA 视觉寻物 CLI
-PYTHONPATH=. python scripts/robot_cli.py status
-PYTHONPATH=. python scripts/robot_vla_cli.py "去客厅看看有没有蓝色水杯"
+# MentorPi 机器人直控与 VLA 视觉寻物 CLI（默认读取 .env 中的 AIR_ROBOT_ROSBRIDGE_URL，也可传入 --url）
+python scripts/robot_cli.py status
+python scripts/robot_vla_cli.py "去客厅看看有没有蓝色水杯"
 ```
 
 ### 5. 运行自动化测试

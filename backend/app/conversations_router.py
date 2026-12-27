@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.security import get_current_user
 from app.db.database import get_db
-from app.db.models import Conversation, Message, User
+from app.db.models import Conversation, Message, Persona, User
 
 router = APIRouter(prefix="/api/conversations", tags=["conversations"])
 
@@ -55,7 +55,16 @@ async def create_conversation(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    c = Conversation(user_id=user.id, persona_id=req.persona_id, title=req.title or "新对话")
+    persona_id = req.persona_id or None
+    if persona_id is not None:
+        owned = (
+            await db.execute(
+                select(Persona.id).where(Persona.id == persona_id, Persona.user_id == user.id)
+            )
+        ).scalar_one_or_none()
+        if not owned:
+            raise HTTPException(status_code=404, detail="人设不存在")
+    c = Conversation(user_id=user.id, persona_id=persona_id, title=req.title or "新对话")
     db.add(c)
     await db.commit()
     await db.refresh(c)

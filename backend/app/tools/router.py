@@ -13,7 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.security import get_admin_user, get_current_user
 from app.db.database import get_db
 from app.db.models import CustomHTTPTool, MCPServerConfig, SkillPipeline, ToolPolicy, User
+from app.security_ssrf import SSRFBlockedError, validate_outbound_url_async, validate_template_url_async
 from app.tools.registry import (
+    _BUILTIN_TOOLS,
+    _PLUGIN_TOOLS,
+    evict_mcp_server_cache,
     get_available_tools_for_user,
     refresh_mcp_server_cache,
     reload_python_plugins,
@@ -91,6 +95,14 @@ async def update_tool_policy(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    effective_confirm = req.require_confirm
+    if user.role != "admin" and not effective_confirm:
+        # Prevent non-admin from downgrading require_confirm=True on global tools
+        current_tools = await get_available_tools_for_user(db, user, persona=None, include_disabled=True)
+        rt = current_tools.get(tool_name)
+        if rt is not None and rt.is_global and rt.require_confirm:
+            effective_confirm = True
+
     row = (
         await db.execute(
             select(ToolPolicy).where(ToolPolicy.user_id == user.id, ToolPolicy.tool_name == tool_name)
@@ -98,14 +110,14 @@ async def update_tool_policy(
     ).scalar_one_or_none()
     if row:
         row.enabled = req.enabled
-        row.require_confirm = req.require_confirm
+        row.require_confirm = effective_confirm
     else:
         db.add(
             ToolPolicy(
                 user_id=user.id,
                 tool_name=tool_name,
                 enabled=req.enabled,
-                require_confirm=req.require_confirm,
+                require_confirm=effective_confirm,
             )
         )
     await db.commit()
@@ -126,6 +138,7 @@ async def list_mcp_servers(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    is_admin = user.role == "admin"
     rows = (
         await db.execute(
             select(MCPServerConfig)
@@ -140,13 +153,13 @@ async def list_mcp_servers(
                 "name": s.name,
                 "transport": s.transport,
                 "is_global": s.is_global,
-                "can_delete": (user.role == "admin") or (s.owner_user_id == user.id),
-                "command": s.command if user.role == "admin" else "",
-                "url": s.url,
+                "can_delete": is_admin or (s.owner_user_id == user.id),
+                "command": s.command if is_admin else "",
+                "url": s.url if (is_admin or not s.is_global) else "",
                 "enabled": s.enabled,
                 "require_confirm": s.require_confirm,
                 "last_status": s.last_status,
-                "last_error": s.last_error,
+                "last_error": s.last_error if (is_admin or not s.is_global) else "",
             }
             for s in rows
         ]
@@ -160,12 +173,19 @@ async def create_mcp_server(
     db: AsyncSession = Depends(get_db),
 ):
     transport = req.transport.lower()
+    if transport not in ("stdio", "sse", "streamable_http"):
+        raise HTTPException(status_code=400, detail="不支持的 MCP 传输协议")
     if transport == "stdio" and user.role != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可配置本地 stdio MCP Server，普通用户请使用远程 SSE / Streamable HTTP")
     if req.is_global and user.role != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可创建全局 MCP Server")
-    if transport in ("sse", "streamable_http") and not req.url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="远程 MCP Server 需要提供有效的 http(s) URL")
+    if transport in ("sse", "streamable_http"):
+        if not req.url.startswith(("http://", "https://")):
+            raise HTTPException(status_code=400, detail="远程 MCP Server 需要提供有效的 http(s) URL")
+        try:
+            await validate_outbound_url_async(req.url.strip(), allow_private=(user.role == "admin"))
+        except SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=f"URL 安全校验未通过: {exc}") from exc
 
     srv = MCPServerConfig(
         owner_user_id=None if req.is_global else user.id,
@@ -182,7 +202,7 @@ async def create_mcp_server(
     db.add(srv)
     await db.commit()
     await db.refresh(srv)
-    discovered = await refresh_mcp_server_cache(db, srv)
+    discovered = await refresh_mcp_server_cache(db, srv, allow_private=(user.role == "admin"))
     return {"server": {"id": srv.id, "name": srv.name, "last_status": srv.last_status, "discovered_tools": len(discovered)}}
 
 
@@ -193,16 +213,13 @@ async def sync_mcp_server(
     db: AsyncSession = Depends(get_db),
 ):
     srv = (
-        await db.execute(
-            select(MCPServerConfig).where(
-                MCPServerConfig.id == server_id,
-                or_(MCPServerConfig.is_global.is_(True), MCPServerConfig.owner_user_id == user.id),
-            )
-        )
+        await db.execute(select(MCPServerConfig).where(MCPServerConfig.id == server_id))
     ).scalar_one_or_none()
     if not srv:
         raise HTTPException(status_code=404, detail="MCP Server 不存在")
-    tools = await refresh_mcp_server_cache(db, srv)
+    if srv.owner_user_id != user.id and user.role != "admin":
+        raise HTTPException(status_code=403, detail="无权同步此 MCP Server")
+    tools = await refresh_mcp_server_cache(db, srv, allow_private=(user.role == "admin"))
     return {"status": srv.last_status, "error": srv.last_error, "tools": tools}
 
 
@@ -219,6 +236,7 @@ async def delete_mcp_server(
         raise HTTPException(status_code=403, detail="无权删除此 MCP Server")
     await db.delete(srv)
     await db.commit()
+    evict_mcp_server_cache(server_id)
     return {"ok": True}
 
 
@@ -227,6 +245,7 @@ async def delete_mcp_server(
 
 @router.get("/http")
 async def list_http_tools(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    is_admin = user.role == "admin"
     rows = (
         await db.execute(
             select(CustomHTTPTool)
@@ -241,12 +260,12 @@ async def list_http_tools(user: User = Depends(get_current_user), db: AsyncSessi
                 "name": r.name,
                 "description": r.description,
                 "method": r.method,
-                "url": r.url,
+                "url": r.url if (is_admin or not r.is_global) else "",
                 "is_global": r.is_global,
-                "can_delete": (user.role == "admin") or (r.owner_user_id == user.id),
+                "can_delete": is_admin or (r.owner_user_id == user.id),
                 "require_confirm": r.require_confirm,
                 "parameters_schema": json.loads(r.parameters_schema_json or "{}"),
-                "body_template": json.loads(r.body_template_json or "{}"),
+                "body_template": json.loads(r.body_template_json or "{}") if (is_admin or not r.is_global) else {},
             }
             for r in rows
         ]
@@ -261,12 +280,23 @@ async def create_http_tool(
 ):
     if req.is_global and user.role != "admin":
         raise HTTPException(status_code=403, detail="仅管理员可创建全局 HTTP 工具")
+    clean_name = req.name.strip()
+    if clean_name in _BUILTIN_TOOLS or clean_name in _PLUGIN_TOOLS:
+        raise HTTPException(status_code=400, detail=f"工具名称 '{clean_name}' 与系统内置或插件工具冲突，请更换名称")
+    method = req.method.upper()
+    if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+        raise HTTPException(status_code=400, detail="不支持的 HTTP 方法")
+    try:
+        await validate_template_url_async(req.url.strip(), allow_private=(user.role == "admin"))
+    except SSRFBlockedError as exc:
+        raise HTTPException(status_code=400, detail=f"URL 安全校验未通过: {exc}") from exc
+
     row = CustomHTTPTool(
         owner_user_id=None if req.is_global else user.id,
         is_global=req.is_global,
-        name=req.name.strip(),
+        name=clean_name,
         description=req.description.strip(),
-        method=req.method.upper(),
+        method=method,
         url=req.url.strip(),
         headers_json=json.dumps(req.headers, ensure_ascii=False),
         parameters_schema_json=json.dumps(req.parameters_schema, ensure_ascii=False),

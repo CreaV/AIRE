@@ -59,7 +59,10 @@ class OpenWakeWordDetector:
         if sample_rate != 16000:
             raise ValueError("OpenWakeWordDetector expects 16 kHz PCM input.")
 
-        frame = self._np.frombuffer(pcm_frame, dtype=self._np.int16)
+        usable = len(pcm_frame) & ~1
+        if usable == 0:
+            return False
+        frame = self._np.frombuffer(pcm_frame[:usable], dtype=self._np.int16)
         predictions = self._model.predict(frame)
         return any(score >= self._threshold for score in predictions.values())
 
@@ -89,6 +92,7 @@ class PorcupineWakeWordDetector:
             keywords=keywords,
             sensitivities=sensitivities,
         )
+        self._pcm_buffer = bytearray()
 
     @property
     def sample_rate(self) -> int:
@@ -101,12 +105,25 @@ class PorcupineWakeWordDetector:
     def detect(self, pcm_frame: bytes, sample_rate: int) -> bool:
         if sample_rate != self.sample_rate:
             raise ValueError(f"Porcupine expects {self.sample_rate} Hz PCM input.")
+        if not pcm_frame:
+            return False
 
-        samples = [
-            int.from_bytes(pcm_frame[index : index + 2], "little", signed=True)
-            for index in range(0, len(pcm_frame) - 1, 2)
-        ]
-        return self._porcupine.process(samples) >= 0
+        self._pcm_buffer.extend(pcm_frame)
+        frame_bytes = self.frame_length * 2
+        if frame_bytes <= 0:
+            return False
+
+        detected = False
+        while len(self._pcm_buffer) >= frame_bytes:
+            chunk = bytes(self._pcm_buffer[:frame_bytes])
+            del self._pcm_buffer[:frame_bytes]
+            samples = [
+                int.from_bytes(chunk[index : index + 2], "little", signed=True)
+                for index in range(0, frame_bytes, 2)
+            ]
+            if self._porcupine.process(samples) >= 0:
+                detected = True
+        return detected
 
     def close(self) -> None:
         self._porcupine.delete()

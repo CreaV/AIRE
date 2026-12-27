@@ -53,20 +53,29 @@ class RosbridgeClient:
         self._pending: dict[tuple[str, str], asyncio.Future] = {}
         # Feedback callbacks keyed by goal id
         self._feedback_cbs: dict[str, Callable[[dict[str, Any]], None]] = {}
-        # One-shot subscription futures keyed by topic
-        self._sub_futures: dict[str, asyncio.Future] = {}
+        # One-shot subscription futures keyed by (topic, sub_id)
+        self._sub_futures: dict[tuple[str, str], asyncio.Future] = {}
         self._advertised: set[str] = set()
 
     # ------- connection -------
 
     @property
     def connected(self) -> bool:
-        return self._ws is not None
+        return self._ws is not None and getattr(self._ws, "close_code", None) is None
 
     async def connect(self) -> None:
         async with self._lock:
-            if self._ws is not None:
+            if self._ws is not None and getattr(self._ws, "close_code", None) is None:
                 return
+            if self._ws is not None:
+                old_ws, self._ws = self._ws, None
+                old_task, self._reader_task = self._reader_task, None
+                if old_task is not None and old_task is not asyncio.current_task():
+                    old_task.cancel()
+                try:
+                    await old_ws.close()
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
             logger.info("rosbridge.connect url=%s", self.url)
             self._ws = await asyncio.wait_for(
                 websockets.connect(self.url, max_size=20 * 1024 * 1024),
@@ -76,23 +85,52 @@ class RosbridgeClient:
             self._reader_task = asyncio.create_task(self._reader())
 
     async def close(self) -> None:
-        async with self._lock:
-            ws, self._ws = self._ws, None
-            task, self._reader_task = self._reader_task, None
-        if task is not None:
-            task.cancel()
-        if ws is not None:
-            await ws.close()
+        await self._teardown()
 
-    async def _send(self, payload: dict[str, Any]) -> None:
+    async def _send(self, payload: dict[str, Any]) -> bool:
+        """Send a JSON message, reconnecting once if the socket went stale.
+
+        Returns True if a reconnect occurred during send.
+        """
         await self.connect()
         try:
+            assert self._ws is not None
             await self._ws.send(json.dumps(payload))
-        except websockets.ConnectionClosed:
+            return False
+        except (websockets.ConnectionClosed, OSError):
             # One reconnect attempt, then let the error surface.
             await self._teardown()
             await self.connect()
+            assert self._ws is not None
             await self._ws.send(json.dumps(payload))
+            return True
+
+    async def _send_and_register(
+        self,
+        payload: dict[str, Any],
+        register: Callable[[asyncio.Future], None],
+    ) -> asyncio.Future:
+        """Register a response future and send payload; safely re-register on stale reconnect."""
+        await self.connect()
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        register(fut)
+        try:
+            assert self._ws is not None
+            await self._ws.send(json.dumps(payload))
+            return fut
+        except (websockets.ConnectionClosed, OSError):
+            await self._teardown()
+            # Consume any exception set by _teardown on the discarded first future
+            # to avoid asyncio 'Future exception was never retrieved' warnings.
+            if fut.done() and not fut.cancelled():
+                _ = fut.exception()
+            await self.connect()
+            fut = loop.create_future()
+            register(fut)
+            assert self._ws is not None
+            await self._ws.send(json.dumps(payload))
+            return fut
 
     async def _teardown(self) -> None:
         async with self._lock:
@@ -110,6 +148,12 @@ class RosbridgeClient:
             if not fut.done():
                 fut.set_exception(RosbridgeError("rosbridge connection lost"))
         self._pending.clear()
+        for fut in list(self._sub_futures.values()):
+            if not fut.done():
+                fut.set_exception(RosbridgeError("rosbridge connection lost"))
+        self._sub_futures.clear()
+        self._feedback_cbs.clear()
+        self._advertised.clear()
 
     async def _reader(self) -> None:
         ws = self._ws
@@ -122,6 +166,8 @@ class RosbridgeClient:
                 self._dispatch(msg)
         except (websockets.ConnectionClosed, asyncio.CancelledError):
             pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("rosbridge.reader_error err=%s", exc)
         finally:
             if self._ws is ws:
                 await self._teardown()
@@ -144,9 +190,12 @@ class RosbridgeClient:
                 cb(msg.get("values", {}))
         elif op == "publish":
             topic = msg.get("topic", "")
-            fut = self._sub_futures.pop(topic, None)
-            if fut is not None and not fut.done():
-                fut.set_result(msg.get("msg", {}))
+            payload_msg = msg.get("msg", {})
+            matched_keys = [key for key in list(self._sub_futures.keys()) if key[0] == topic]
+            for key in matched_keys:
+                fut = self._sub_futures.pop(key, None)
+                if fut is not None and not fut.done():
+                    fut.set_result(payload_msg)
 
     # ------- protocol ops -------
 
@@ -158,16 +207,21 @@ class RosbridgeClient:
         timeout: float = 5.0,
     ) -> dict[str, Any]:
         msg_id = f"srv{next(self._id_counter)}"
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._pending[("service_response", msg_id)] = fut
-        await self._send({
-            "op": "call_service",
-            "id": msg_id,
-            "service": service,
-            "type": service_type,
-            "args": args or {},
-        })
+
+        def _register(fut: asyncio.Future) -> None:
+            self._pending[("service_response", msg_id)] = fut
+
         try:
+            fut = await self._send_and_register(
+                {
+                    "op": "call_service",
+                    "id": msg_id,
+                    "service": service,
+                    "type": service_type,
+                    "args": args or {},
+                },
+                _register,
+            )
             response = await asyncio.wait_for(fut, timeout=timeout)
         finally:
             self._pending.pop(("service_response", msg_id), None)
@@ -180,23 +234,38 @@ class RosbridgeClient:
         if topic not in self._advertised:
             await self._send({"op": "advertise", "topic": topic, "type": msg_type})
             self._advertised.add(topic)
-        await self._send({"op": "publish", "topic": topic, "msg": msg})
+        reconnected = await self._send({"op": "publish", "topic": topic, "msg": msg})
+        if reconnected and topic not in self._advertised:
+            await self._send({"op": "advertise", "topic": topic, "type": msg_type})
+            self._advertised.add(topic)
+            await self._send({"op": "publish", "topic": topic, "msg": msg})
 
     async def subscribe_once(
         self, topic: str, msg_type: str, timeout: float = 3.0,
     ) -> dict[str, Any]:
         """Grab a single message from a topic (works with latched topics)."""
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._sub_futures[topic] = fut
-        await self._send({"op": "subscribe", "topic": topic, "type": msg_type})
+        sub_id = f"sub{next(self._id_counter)}"
+        sub_key = (topic, sub_id)
+
+        def _register(fut: asyncio.Future) -> None:
+            self._sub_futures[sub_key] = fut
+
         try:
+            fut = await self._send_and_register(
+                {"op": "subscribe", "id": sub_id, "topic": topic, "type": msg_type},
+                _register,
+            )
             return await asyncio.wait_for(fut, timeout=timeout)
         finally:
-            self._sub_futures.pop(topic, None)
-            try:
-                await self._send({"op": "unsubscribe", "topic": topic})
-            except Exception:  # noqa: BLE001 - connection may be gone
-                pass
+            self._sub_futures.pop(sub_key, None)
+            if self.connected and not any(t == topic for t, _ in self._sub_futures):
+                try:
+                    assert self._ws is not None
+                    await self._ws.send(
+                        json.dumps({"op": "unsubscribe", "id": sub_id, "topic": topic})
+                    )
+                except Exception:  # noqa: BLE001 - best effort; never trigger reconnect
+                    pass
 
     async def send_action_goal(
         self,
@@ -207,26 +276,40 @@ class RosbridgeClient:
         feedback_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> ActionResult:
         msg_id = f"goal{next(self._id_counter)}"
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._pending[("action_result", msg_id)] = fut
-        if feedback_cb is not None:
-            self._feedback_cbs[msg_id] = feedback_cb
-        await self._send({
-            "op": "send_action_goal",
-            "id": msg_id,
-            "action": action,
-            "action_type": action_type,
-            "args": goal,
-            "feedback": feedback_cb is not None,
-        })
+
+        def _register(fut: asyncio.Future) -> None:
+            self._pending[("action_result", msg_id)] = fut
+            if feedback_cb is not None:
+                self._feedback_cbs[msg_id] = feedback_cb
+
         try:
+            fut = await self._send_and_register(
+                {
+                    "op": "send_action_goal",
+                    "id": msg_id,
+                    "action": action,
+                    "action_type": action_type,
+                    "args": goal,
+                    "feedback": feedback_cb is not None,
+                },
+                _register,
+            )
             response = await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError:
-            # Don't leave the robot running an unbounded goal.
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            # Don't leave the robot running an unbounded goal on timeout OR cancellation.
+            async def _send_cancel() -> None:
+                cancel_payload = {
+                    "op": "cancel_action_goal",
+                    "id": msg_id,
+                    "action": action,
+                }
+                if self.connected and self._ws is not None:
+                    await self._ws.send(json.dumps(cancel_payload))
+                else:
+                    await self._send(cancel_payload)
+
             try:
-                await self._send({
-                    "op": "cancel_action_goal", "id": msg_id, "action": action,
-                })
+                await asyncio.wait_for(asyncio.shield(_send_cancel()), timeout=2.0)
             except Exception:  # noqa: BLE001
                 pass
             raise

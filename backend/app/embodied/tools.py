@@ -15,12 +15,39 @@ from air_engine.edge.mqtt.local_client import LocalMqttClient
 from app.settings_service import resolve_embodied_config, resolve_user_llm_config
 
 _ROBOT_CLIENTS: dict[str, RosbridgeClient] = {}
+_CLOSING_TASKS: set[asyncio.Task] = set()
+
+
+def _schedule_close_client(cli: RosbridgeClient) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(cli.close())
+    _CLOSING_TASKS.add(task)
+    task.add_done_callback(_CLOSING_TASKS.discard)
+
+
+async def close_robot_clients() -> None:
+    clients = list(_ROBOT_CLIENTS.values())
+    _ROBOT_CLIENTS.clear()
+    for cli in clients:
+        try:
+            await cli.close()
+        except Exception:
+            pass
 
 
 def _get_robot_router(cfg: dict[str, Any]) -> tuple[Optional[RobotToolRouter], Optional[RosbridgeClient], str]:
     url = (cfg.get("robot_rosbridge_url") or os.getenv("AIR_ROBOT_ROSBRIDGE_URL") or "").strip()
     if not url:
         return None, None, ""
+    # Close and evict stale RosbridgeClient instances if the configured URL changed.
+    stale_urls = [existing for existing in list(_ROBOT_CLIENTS.keys()) if existing != url]
+    for old_url in stale_urls:
+        old_cli = _ROBOT_CLIENTS.pop(old_url, None)
+        if old_cli is not None:
+            _schedule_close_client(old_cli)
     cli = _ROBOT_CLIENTS.get(url)
     if cli is None:
         cli = RosbridgeClient(url)
@@ -28,12 +55,40 @@ def _get_robot_router(cfg: dict[str, Any]) -> tuple[Optional[RobotToolRouter], O
     return RobotToolRouter(cli), cli, url
 
 
+def _parse_area_entity_map(raw: Any) -> dict[str, str]:
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return {}
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items()}
+
+
 def _get_ha_router(cfg: dict[str, Any]) -> tuple[Optional[HomeAssistantToolRouter], str]:
     url = (cfg.get("home_assistant_url") or os.getenv("HOME_ASSISTANT_URL") or "").strip()
     token = (cfg.get("home_assistant_token") or os.getenv("HOME_ASSISTANT_TOKEN") or "").strip()
     if not url or not token:
         return None, ""
-    return HomeAssistantToolRouter(HomeAssistantClient(url, token, timeout_seconds=5.0)), url
+    area_map = _parse_area_entity_map(cfg.get("ha_area_entity_map"))
+    return HomeAssistantToolRouter(
+        HomeAssistantClient(url, token, timeout_seconds=5.0),
+        area_entity_map=area_map or None,
+    ), url
+
+
+async def _shielded_robot_stop(router: RobotToolRouter) -> None:
+    try:
+        await asyncio.wait_for(
+            asyncio.shield(router.handle_tool_call("robot.stop", {})),
+            timeout=3.0,
+        )
+    except Exception:
+        pass
 
 
 def build_embodied_tool_specs() -> list[dict[str, Any]]:
@@ -44,19 +99,25 @@ def build_embodied_tool_specs() -> list[dict[str, Any]]:
         router, _ = _get_ha_router(cfg)
         if not router:
             return json.dumps({"ok": False, "error": "Home Assistant 尚未配置（请在系统设置中填写 URL 和 Token）"}, ensure_ascii=False)
-        res = await router.handle_tool_call(
-            "home_assistant.search_entities",
-            {"query": query, "domain": domain or None, "limit": int(limit or 5)},
-        )
-        return json.dumps(res, ensure_ascii=False)
+        try:
+            res = await router.handle_tool_call(
+                "home_assistant.search_entities",
+                {"query": query, "domain": domain or None, "limit": int(limit or 5)},
+            )
+            return json.dumps(res, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": f"Home Assistant 搜索失败: {str(exc)[:160]}"}, ensure_ascii=False)
 
     async def ha_get_state(ctx: Any, entity_id: str) -> str:
         cfg = await resolve_embodied_config(ctx.db)
         router, _ = _get_ha_router(cfg)
         if not router:
             return json.dumps({"ok": False, "error": "Home Assistant 尚未配置"}, ensure_ascii=False)
-        res = await router.handle_tool_call("home_assistant.get_state", {"entity_id": entity_id})
-        return json.dumps(res, ensure_ascii=False)
+        try:
+            res = await router.handle_tool_call("home_assistant.get_state", {"entity_id": entity_id})
+            return json.dumps(res, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": f"Home Assistant 状态查询失败: {str(exc)[:160]}"}, ensure_ascii=False)
 
     async def ha_call_service(ctx: Any, domain: str, service: str, entity_id: str = "", area_id: str = "", extra_json: str = "") -> str:
         cfg = await resolve_embodied_config(ctx.db)
@@ -75,25 +136,31 @@ def build_embodied_tool_specs() -> list[dict[str, Any]]:
             sdata["entity_id"] = entity_id
         if area_id:
             sdata["area_id"] = area_id
-        res = await router.handle_tool_call(
-            "home_assistant.call_service",
-            {"domain": domain, "service": service, "service_data": sdata},
-        )
-        return json.dumps(res, ensure_ascii=False)
+        try:
+            res = await router.handle_tool_call(
+                "home_assistant.call_service",
+                {"domain": domain, "service": service, "service_data": sdata},
+            )
+            return json.dumps(res, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": f"Home Assistant 控制失败: {str(exc)[:160]}"}, ensure_ascii=False)
 
     async def mqtt_publish(ctx: Any, topic: str, payload: str = "", qos: int = 0, retain: bool = False) -> str:
         cfg = await resolve_embodied_config(ctx.db)
         host = (cfg.get("mqtt_host") or os.getenv("MQTT_HOST") or "").strip()
         if not host:
             return json.dumps({"ok": False, "error": "MQTT Broker 尚未配置（请在系统设置中填写 MQTT Host）"}, ensure_ascii=False)
-        client = LocalMqttClient(
-            host=host,
-            port=int(cfg.get("mqtt_port") or os.getenv("MQTT_PORT") or 1883),
-            username=(cfg.get("mqtt_username") or os.getenv("MQTT_USERNAME") or None),
-            password=(cfg.get("mqtt_password") or os.getenv("MQTT_PASSWORD") or None),
-        )
-        res = await client.publish(topic=topic, payload=payload, qos=int(qos or 0), retain=bool(retain))
-        return json.dumps(res, ensure_ascii=False)
+        try:
+            client = LocalMqttClient(
+                host=host,
+                port=int(cfg.get("mqtt_port") or os.getenv("MQTT_PORT") or 1883),
+                username=(cfg.get("mqtt_username") or os.getenv("MQTT_USERNAME") or None),
+                password=(cfg.get("mqtt_password") or os.getenv("MQTT_PASSWORD") or None),
+            )
+            res = await client.publish(topic=topic, payload=payload, qos=int(qos or 0), retain=bool(retain))
+            return json.dumps(res, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": f"MQTT 发布失败: {str(exc)[:160]}"}, ensure_ascii=False)
 
     async def robot_status(ctx: Any) -> str:
         cfg = await resolve_embodied_config(ctx.db)
@@ -141,6 +208,9 @@ def build_embodied_tool_specs() -> list[dict[str, Any]]:
                 "robot.move", {"direction": direction, "distance": float(distance), "speed": float(speed or 0.2)}
             )
             return json.dumps(res, ensure_ascii=False)
+        except asyncio.CancelledError:
+            await _shielded_robot_stop(router)
+            raise
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)[:160]}, ensure_ascii=False)
 
@@ -154,6 +224,9 @@ def build_embodied_tool_specs() -> list[dict[str, Any]]:
                 "robot.rotate", {"angle_deg": float(angle_deg), "speed": float(speed or 0.6)}
             )
             return json.dumps(res, ensure_ascii=False)
+        except asyncio.CancelledError:
+            await _shielded_robot_stop(router)
+            raise
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)[:160]}, ensure_ascii=False)
 
@@ -179,17 +252,24 @@ def build_embodied_tool_specs() -> list[dict[str, Any]]:
 
             vlm_model = (cfg.get("robot_vla_model") or os.getenv("ROBOT_VLA_MODEL") or "gemini-2.5-flash").strip()
             llm_cfg = await resolve_user_llm_config(ctx.db, getattr(ctx, "user", None))
-            vlm_key = (
-                os.getenv("GEMINI_API_KEY")
-                or os.getenv("GOOGLE_API_KEY")
-                or (llm_cfg.get("api_key") or "").strip()
-                or None
-            )
+            vlm_base_url = (llm_cfg.get("base_url") or "").strip() or None
+            llm_api_key = (llm_cfg.get("api_key") or "").strip()
+            if vlm_base_url and llm_api_key:
+                vlm_key: Optional[str] = llm_api_key
+            else:
+                vlm_key = (
+                    os.getenv("GEMINI_API_KEY")
+                    or os.getenv("GOOGLE_API_KEY")
+                    or llm_api_key
+                    or None
+                )
             agent = RobotVlmAgent(
                 router=router,
                 client=cli,
                 model=vlm_model,
                 api_key=vlm_key,
+                base_url=vlm_base_url,
+                cancel_event=getattr(ctx, "cancel_event", None),
                 max_steps=max(1, min(int(max_steps or 12), 25)),
             )
             result = await agent.run(task=task)
@@ -202,10 +282,7 @@ def build_embodied_tool_specs() -> list[dict[str, Any]]:
                 ensure_ascii=False,
             )
         except asyncio.CancelledError:
-            try:
-                await router.handle_tool_call("robot.stop", {})
-            except Exception:
-                pass
+            await _shielded_robot_stop(router)
             raise
         except Exception as exc:
             return json.dumps({"ok": False, "error": f"机器人视觉任务异常: {str(exc)[:180]}"}, ensure_ascii=False)

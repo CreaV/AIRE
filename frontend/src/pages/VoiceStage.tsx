@@ -89,16 +89,18 @@ export const VoiceStage: React.FC<Props> = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const syncedConvIdRef = useRef<string | null>(null);
   const syncedPersonaIdRef = useRef<string | null>(null);
+  const onConversationReadyRef = useRef(onConversationReady);
+  onConversationReadyRef.current = onConversationReady;
 
   const refreshMicDevices = async () => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
       const devs = await navigator.mediaDevices.enumerateDevices();
-      const mics = devs.filter((d) => d.kind === "audioinput");
+      const mics = devs.filter((d) => d.kind === "audioinput" && Boolean(d.deviceId));
       setAudioInputs(mics);
-      if (!selectedMicId && mics.length > 0 && mics[0].deviceId) {
-        setSelectedMicId(mics[0].deviceId);
-      }
+      setSelectedMicId((prev) =>
+        prev && mics.some((m) => m.deviceId === prev) ? prev : mics[0]?.deviceId || ""
+      );
     } catch {
       // ignore
     }
@@ -139,7 +141,18 @@ export const VoiceStage: React.FC<Props> = ({
 
   useEffect(() => {
     const engine = new DuplexAudioEngine({
-      onConnectionChange: setConnected,
+      onConnectionChange: (isConn) => {
+        setConnected(isConn);
+        if (!isConn) {
+          setCallActive(false);
+          setMuted(false);
+          setSessionState("IDLE");
+        }
+      },
+      onCallStateChange: (active) => {
+        setCallActive(active);
+        if (!active) setMuted(false);
+      },
       onMicLevel: (r) => setMicRms(r),
       onSpeakerLevel: (r) => setSpkRms(r),
       onError: (m) => setErrorBanner(m),
@@ -150,7 +163,7 @@ export const VoiceStage: React.FC<Props> = ({
               const changed = syncedConvIdRef.current !== ev.conversation_id;
               syncedConvIdRef.current = ev.conversation_id;
               if (ev.persona?.id) syncedPersonaIdRef.current = ev.persona.id;
-              if (changed) onConversationReady(ev.conversation_id);
+              if (changed) onConversationReadyRef.current(ev.conversation_id);
             }
             break;
           case "state.change":
@@ -277,13 +290,26 @@ export const VoiceStage: React.FC<Props> = ({
 
   // Sync conversation or persona switch over existing WebSocket (only when actually changed!)
   useEffect(() => {
-    if (engineRef.current?.isConnected && conversationId && conversationId !== syncedConvIdRef.current) {
-      syncedConvIdRef.current = conversationId;
-      engineRef.current.sendJson({
-        type: "session.switch_conversation",
-        conversation_id: conversationId,
-        persona_id: activePersona?.id,
-      });
+    if (conversationId !== syncedConvIdRef.current) {
+      setPartialCaption("");
+      setPendingConfirms([]);
+      setActiveTasks([]);
+      setErrorBanner("");
+      engineRef.current?.flushPlayback();
+      if (conversationId) {
+        if (engineRef.current?.isConnected) {
+          syncedConvIdRef.current = conversationId;
+          if (activePersona?.id) {
+            syncedPersonaIdRef.current = activePersona.id;
+          }
+          engineRef.current.sendJson({
+            type: "session.switch_conversation",
+            conversation_id: conversationId,
+          });
+        }
+      } else {
+        syncedConvIdRef.current = null;
+      }
     }
   }, [conversationId]);
 
@@ -329,6 +355,9 @@ export const VoiceStage: React.FC<Props> = ({
     const next = !voiceReplyEnabled;
     setVoiceReplyEnabled(next);
     engineRef.current?.sendJson({ type: "session.set_voice_enabled", enabled: next });
+    if (next) {
+      engineRef.current?.ensurePlaybackReady().catch(() => {});
+    }
   };
 
   const manualInterrupt = () => {
@@ -342,28 +371,42 @@ export const VoiceStage: React.FC<Props> = ({
     if (!content) return;
     const eng = engineRef.current;
     if (!eng) return;
-    if (!eng.isConnected) {
-      await eng.connect(conversationId || undefined, activePersona?.id, voiceReplyEnabled);
+    setErrorBanner("");
+    try {
+      if (!eng.isConnected) {
+        await eng.connect(conversationId || undefined, activePersona?.id, voiceReplyEnabled);
+      }
+      if (voiceReplyEnabled) {
+        await eng.ensurePlaybackReady().catch(() => {});
+      }
+      setMessages((prev) => [...prev, { id: `u_${Date.now()}`, role: "user", content }]);
+      eng.sendJson({
+        type: "text.send",
+        content,
+        attachments,
+        speak_reply: voiceReplyEnabled,
+      });
+      setInputText("");
+      setAttachments([]);
+    } catch (err: any) {
+      setErrorBanner(err?.message || "连接语音服务失败，无法发送消息");
     }
-    if (voiceReplyEnabled) {
-      await eng.ensurePlaybackReady().catch(() => {});
-    }
-    setMessages((prev) => [...prev, { id: `u_${Date.now()}`, role: "user", content }]);
-    eng.sendJson({
-      type: "text.send",
-      content,
-      attachments,
-      speak_reply: voiceReplyEnabled,
-    });
-    setInputText("");
-    setAttachments([]);
   };
 
-  const attachLocalTextFile = async (files: FileList | null) => {
-    if (!files) return;
-    for (const f of Array.from(files)) {
-      const txt = await f.text();
-      setAttachments((prev) => [...prev, { name: f.name, text: txt.slice(0, 6000) }]);
+  const attachLocalTextFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    try {
+      const loaded: Array<{ name: string; text: string }> = [];
+      for (const f of Array.from(files)) {
+        const txt = await f.slice(0, 24000).text();
+        loaded.push({ name: f.name, text: txt.slice(0, 6000) });
+      }
+      setAttachments((prev) => [...prev, ...loaded]);
+    } catch (err: any) {
+      setErrorBanner(`读取附件失败：${err?.message || String(err)}`);
+    } finally {
+      e.target.value = "";
     }
   };
 
@@ -700,9 +743,10 @@ export const VoiceStage: React.FC<Props> = ({
               <Paperclip className="w-4 h-4" />
               <input
                 type="file"
+                multiple
                 accept=".txt,.md,.json,.py,.ts,.js,.csv,.yaml,.yml,.log"
                 className="hidden"
-                onChange={(e) => attachLocalTextFile(e.target.files)}
+                onChange={attachLocalTextFile}
               />
             </label>
             <input

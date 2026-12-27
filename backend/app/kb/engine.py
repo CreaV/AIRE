@@ -20,6 +20,14 @@ from app.kb.embeddings import embed_texts
 
 _lance_lock = threading.Lock()
 _lance_db: Any = None
+_SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+def _safe_id(val: str) -> str:
+    cleaned = (val or "").strip()
+    if not _SAFE_ID_RE.match(cleaned):
+        raise ValueError(f"Invalid identifier: {cleaned[:32]}")
+    return cleaned
 
 
 def _get_lance_db():
@@ -81,21 +89,26 @@ def _lance_search_sync(
     kb_ids: list[str],
     top_k: int,
 ) -> list[dict[str, Any]]:
+    try:
+        safe_user = _safe_id(user_id)
+        valid_kbs = [_safe_id(k) for k in kb_ids] if kb_ids else []
+    except ValueError:
+        return []
     db = _get_lance_db()
     tbl_name = _table_name_for_dim(dim)
-    if tbl_name not in db.table_names():
-        return []
-    tbl = db.open_table(tbl_name)
-    safe_user = user_id.replace("'", "")
-    where = f"user_id = '{safe_user}'"
-    if kb_ids:
-        safe_kbs = ", ".join(f"'{k.replace(chr(39), '')}'" for k in kb_ids)
-        where += f" AND kb_id IN ({safe_kbs})"
-    try:
-        rows = tbl.search(query_vec).where(where, prefilter=True).limit(top_k).to_list()
-        return rows
-    except Exception:
-        return []
+    with _lance_lock:
+        if tbl_name not in db.table_names():
+            return []
+        tbl = db.open_table(tbl_name)
+        where = f"user_id = '{safe_user}'"
+        if valid_kbs:
+            safe_kbs = ", ".join(f"'{k}'" for k in valid_kbs)
+            where += f" AND kb_id IN ({safe_kbs})"
+        try:
+            rows = tbl.search(query_vec).where(where, prefilter=True).limit(top_k).to_list()
+            return rows
+        except Exception:
+            return []
 
 
 async def index_document_chunks(
@@ -108,9 +121,17 @@ async def index_document_chunks(
 ) -> int:
     if not chunks:
         return 0
+    safe_did = _safe_id(doc.id)
     vectors = await embed_texts(chunks, llm_cfg)
     dim = len(vectors[0])
     lance_records: list[dict[str, Any]] = []
+
+    # Verify document still exists after potentially slow embedding step
+    still_exists = (
+        await db.execute(select(KBDocument.id).where(KBDocument.id == doc.id))
+    ).scalar_one_or_none()
+    if not still_exists:
+        return 0
 
     for idx, (chunk_text_val, vec) in enumerate(zip(chunks, vectors)):
         cid = uuid.uuid4().hex
@@ -145,25 +166,55 @@ async def index_document_chunks(
             }
         )
 
-    await asyncio.to_thread(_lance_upsert_sync, dim, lance_records)
+    # Commit SQLite rows BEFORE writing to LanceDB so FK integrity is guaranteed
     await db.commit()
+
+    # Re-check existence before LanceDB upsert; if LanceDB fails, roll back SQLite rows
+    try:
+        still_exists = (
+            await db.execute(select(KBDocument.id).where(KBDocument.id == doc.id))
+        ).scalar_one_or_none()
+        if not still_exists:
+            await db.execute(text("DELETE FROM kb_chunks_fts WHERE doc_id = :did"), {"did": doc.id})
+            await db.execute(delete(KBChunk).where(KBChunk.doc_id == doc.id, KBChunk.user_id == user_id))
+            await db.commit()
+            return 0
+        await asyncio.to_thread(_lance_upsert_sync, dim, lance_records)
+    except Exception:
+        await db.rollback()
+        await db.execute(text("DELETE FROM kb_chunks_fts WHERE doc_id = :did"), {"did": doc.id})
+        await db.execute(delete(KBChunk).where(KBChunk.doc_id == doc.id, KBChunk.user_id == user_id))
+        await db.commit()
+        raise
+
+    # Post-upsert check: if document was deleted concurrently during LanceDB write, purge ghost vectors
+    post_exists = (
+        await db.execute(select(KBDocument.id).where(KBDocument.id == doc.id))
+    ).scalar_one_or_none()
+    if not post_exists:
+        await asyncio.to_thread(_lance_delete_sync, f"doc_id = '{safe_did}'")
+        await db.execute(text("DELETE FROM kb_chunks_fts WHERE doc_id = :did"), {"did": doc.id})
+        await db.execute(delete(KBChunk).where(KBChunk.doc_id == doc.id, KBChunk.user_id == user_id))
+        await db.commit()
+        return 0
+
     await refresh_kb_stats(db, kb_id)
     return len(chunks)
 
 
 async def delete_document_index(db: AsyncSession, user_id: str, kb_id: str, doc_id: str) -> None:
+    safe_did = _safe_id(doc_id)
     await db.execute(text("DELETE FROM kb_chunks_fts WHERE doc_id = :did"), {"did": doc_id})
     await db.execute(delete(KBChunk).where(KBChunk.doc_id == doc_id, KBChunk.user_id == user_id))
     await db.commit()
-    safe_did = doc_id.replace("'", "")
     await asyncio.to_thread(_lance_delete_sync, f"doc_id = '{safe_did}'")
     await refresh_kb_stats(db, kb_id)
 
 
 async def delete_kb_index(db: AsyncSession, user_id: str, kb_id: str) -> None:
+    safe_kid = _safe_id(kb_id)
     await db.execute(text("DELETE FROM kb_chunks_fts WHERE kb_id = :kid"), {"kid": kb_id})
     await db.commit()
-    safe_kid = kb_id.replace("'", "")
     await asyncio.to_thread(_lance_delete_sync, f"kb_id = '{safe_kid}'")
 
 

@@ -47,13 +47,27 @@ class SileroVadDetector:
     def is_speech(self, pcm_frame: bytes, sample_rate: int) -> bool:
         if not pcm_frame:
             return False
+        if sample_rate != self.sample_rate:
+            raise ValueError(
+                f"SileroVadDetector expects {self.sample_rate} Hz PCM input, got {sample_rate} Hz."
+            )
+
+        usable = len(pcm_frame) & ~1
+        if usable == 0:
+            return False
 
         import numpy as np
 
         vad = self._get_vad()
-        samples = np.frombuffer(pcm_frame, dtype=np.int16).astype(np.float32) / 32768.0
+        samples = np.frombuffer(pcm_frame[:usable], dtype=np.int16).astype(np.float32) / 32768.0
         vad.accept_waveform(samples)
-        return vad.is_speech_detected()
+        detected = bool(vad.is_speech_detected())
+        # Drain completed speech segments from sherpa-onnx's internal C++ queue
+        # so always-on edge devices don't leak float32 waveform buffers forever.
+        if hasattr(vad, "empty") and hasattr(vad, "pop"):
+            while not vad.empty():
+                vad.pop()
+        return detected
 
     def _get_vad(self):
         if self._vad is not None:

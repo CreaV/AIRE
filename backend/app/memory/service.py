@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Optional
 
 import numpy as np
 from openai import AsyncOpenAI
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import AsyncSessionLocal
@@ -167,16 +168,16 @@ async def extract_memories_background(
             for m in existing
         )
 
-        # Check conversation length to also refresh working_summary periodically
+        # Check conversation length accurately (avoid limit(30) summary storm!)
         conv = (
             await db.execute(select(Conversation).where(Conversation.id == conversation_id))
         ).scalar_one_or_none()
-        msg_count = len(
+        msg_count = int(
             (
                 await db.execute(
-                    select(Message.id).where(Message.conversation_id == conversation_id).limit(30)
+                    select(func.count()).select_from(Message).where(Message.conversation_id == conversation_id)
                 )
-            ).all()
+            ).scalar_one()
         )
         need_summary = conv is not None and msg_count >= 12 and (msg_count % 6 == 0)
 
@@ -243,18 +244,33 @@ async def extract_memories_background(
         except Exception:
             return
 
-        ops = data.get("ops") or []
+        if not isinstance(data, dict):
+            return
+
+        def _safe_importance(val: Any, default: float = 0.65) -> float:
+            try:
+                num = float(default if val is None else val)
+                if not math.isfinite(num):
+                    return default
+                return max(0.0, min(1.0, num))
+            except (TypeError, ValueError):
+                return default
+
+        raw_ops = data.get("ops")
+        ops = raw_ops if isinstance(raw_ops, list) else []
         existing_map = {m.id: m for m in existing}
         for op in ops[:5]:
+            if not isinstance(op, dict):
+                continue
             action = op.get("action")
-            content = (op.get("content") or "").strip()
+            content = str(op.get("content") or "").strip()
             if not content:
                 continue
             if action == "update" and op.get("existing_id") in existing_map:
                 target = existing_map[op["existing_id"]]
                 target.content = content
                 if "importance" in op:
-                    target.importance = float(op["importance"])
+                    target.importance = _safe_importance(op.get("importance"), default=float(target.importance))
             elif action == "add":
                 # Deduplicate near-identical exact text
                 if any(m.content.strip() == content for m in existing):
@@ -265,15 +281,15 @@ async def extract_memories_background(
                     MemoryItem(
                         user_id=user_id,
                         persona_id=target_pid,
-                        tier=op.get("tier", "semantic"),
-                        category=op.get("category", "fact"),
-                        content=content,
-                        importance=float(op.get("importance", 0.65)),
+                        tier=str(op.get("tier") or "semantic")[:16],
+                        category=str(op.get("category") or "fact")[:32],
+                        content=content[:1000],
+                        importance=_safe_importance(op.get("importance"), default=0.65),
                         source_conversation_id=conversation_id,
                     )
                 )
 
-        summary_update = (data.get("working_summary_update") or "").strip()
+        summary_update = str(data.get("working_summary_update") or "").strip()
         if summary_update and conv:
             conv.working_summary = summary_update[:1000]
 

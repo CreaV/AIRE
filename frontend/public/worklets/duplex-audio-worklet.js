@@ -18,6 +18,10 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (ev) => {
       if (ev.data && ev.data.type === "mute") {
         this.muted = Boolean(ev.data.muted);
+        if (this.muted) {
+          this.outIdx = 0;
+          this.phase = 0;
+        }
       }
     };
   }
@@ -29,6 +33,8 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     }
     const chan = input[0];
     if (this.muted) {
+      this.outIdx = 0;
+      this.phase = 0;
       return true;
     }
     let idx = this.phase;
@@ -76,32 +82,42 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
     // Small 60ms jitter prebuffer (1440 samples @ 24kHz) on idle -> playing transition
     this.prebufferSamples = 1440;
     this.primed = false;
+    this.turnDone = false;
     this.waitQuanta = 0;
+    this.underrunQuanta = 0;
+    // ~250ms underrun tolerance for brief inter-chunk jitter or short notices without turn_done
+    this.underrunLimit = Math.max(40, Math.round((sampleRate / 128) * 0.25));
 
     this.port.onmessage = (ev) => {
       const msg = ev.data;
       if (!msg) return;
       if (msg.type === "flush") {
-        // Instantaneous buffer wipe on Jev YIELD barge-in!
+        // Instantaneous buffer wipe on TurnGate YIELD barge-in!
+        const flushedTurnId = this.activeTurnId;
         this.readPos = 0;
         this.writePos = 0;
         this.available = 0;
         this.frac = 0;
         this.primed = false;
+        this.turnDone = false;
         this.waitQuanta = 0;
-        if (typeof msg.turnId === "number") {
-          this.activeTurnId = msg.turnId;
-        }
+        this.underrunQuanta = 0;
+        this.activeTurnId =
+          typeof msg.turnId === "number"
+            ? Math.max(this.activeTurnId, msg.turnId)
+            : this.activeTurnId + 1;
         if (this.isPlaying) {
           this.isPlaying = false;
-          this.port.postMessage({ type: "playback_state", playing: false, turnId: this.activeTurnId });
+          this.port.postMessage({ type: "playback_state", playing: false, turnId: flushedTurnId });
         }
         return;
       }
       if (msg.type === "turn_done") {
-        // Flush any short trailing utterance (<60ms) immediately when the turn finishes
-        if (this.available > 2) {
+        // Mark turn complete so remaining samples drain down to 0 cleanly
+        this.turnDone = true;
+        if (this.available > 0) {
           this.primed = true;
+          this.waitQuanta = 0;
         }
         return;
       }
@@ -117,6 +133,11 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
         }
         if (typeof msg.turnId === "number" && msg.turnId > this.activeTurnId) {
           this.activeTurnId = msg.turnId;
+          this.turnDone = false;
+          this.underrunQuanta = 0;
+        } else {
+          this.turnDone = false;
+          this.underrunQuanta = 0;
         }
         // Guard against any odd byteLength so Int16Array never throws RangeError
         const validBytes = msg.buffer.byteLength - (msg.buffer.byteLength % 2);
@@ -144,9 +165,10 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
     if (!output || !output[0]) return true;
     const out = output[0];
     let sumSq = 0;
+    let renderedSamples = false;
 
     // Watchdog: if some audio arrived (<60ms) and waited ~80ms, start playing anyway
-    if (!this.primed && this.available > 2) {
+    if (!this.primed && this.available > 0) {
       this.waitQuanta++;
       if (this.waitQuanta >= 30) {
         this.primed = true;
@@ -154,14 +176,18 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
       }
     }
 
-    if (this.primed && this.available > 2) {
+    const minPlayable = this.turnDone ? 1 : 2;
+
+    if (this.primed && this.available >= minPlayable) {
+      this.underrunQuanta = 0;
       for (let i = 0; i < out.length; i++) {
-        if (this.available > 2) {
+        if (this.available >= minPlayable) {
           const idx0 = this.readPos;
-          const idx1 = (this.readPos + 1) % this.cap;
+          const idx1 = this.available > 1 ? (this.readPos + 1) % this.cap : idx0;
           const val = this.ring[idx0] + (this.ring[idx1] - this.ring[idx0]) * this.frac;
           out[i] = val;
           sumSq += val * val;
+          renderedSamples = true;
           this.frac += this.ratio;
           const step = Math.floor(this.frac);
           if (step > 0) {
@@ -174,13 +200,33 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
           out[i] = 0;
         }
       }
-      if (this.available <= 2) {
+      if (this.turnDone && this.available === 0) {
         this.primed = false;
+        this.turnDone = false;
         this.frac = 0;
         this.waitQuanta = 0;
+        this.underrunQuanta = 0;
       }
     } else {
       out.fill(0);
+      if (this.turnDone && this.available === 0) {
+        this.primed = false;
+        this.turnDone = false;
+        this.frac = 0;
+        this.waitQuanta = 0;
+        this.underrunQuanta = 0;
+      } else if (this.primed && !this.turnDone) {
+        this.underrunQuanta++;
+        if (this.underrunQuanta >= this.underrunLimit) {
+          // Drain any residual 1-sample tail and mark natural end (e.g. short notice)
+          this.readPos = this.writePos;
+          this.available = 0;
+          this.primed = false;
+          this.frac = 0;
+          this.waitQuanta = 0;
+          this.underrunQuanta = 0;
+        }
+      }
     }
 
     // Mirror to stereo if 2 channels exist
@@ -188,10 +234,12 @@ class PcmPlaybackProcessor extends AudioWorkletProcessor {
       output[1].set(out);
     }
 
-    const nowPlaying = this.available > 2;
-    if (nowPlaying !== this.isPlaying) {
-      this.isPlaying = nowPlaying;
-      this.port.postMessage({ type: "playback_state", playing: nowPlaying, turnId: this.activeTurnId });
+    if (!this.isPlaying && renderedSamples && this.primed) {
+      this.isPlaying = true;
+      this.port.postMessage({ type: "playback_state", playing: true, turnId: this.activeTurnId });
+    } else if (this.isPlaying && !this.primed && this.available === 0) {
+      this.isPlaying = false;
+      this.port.postMessage({ type: "playback_state", playing: false, turnId: this.activeTurnId });
     }
 
     this.rmsTick++;

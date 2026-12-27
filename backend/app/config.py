@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+from typing import Annotated, Any, Optional
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import AliasChoices, Field, PrivateAttr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_CORS_ORIGINS = [
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
 
 
 class Settings(BaseSettings):
@@ -15,15 +24,25 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
     app_name: str = "AIRE"
     host: str = "0.0.0.0"
     port: int = 8000
 
-    # Portable storage paths (override via AIRE_DATA_ROOT / AIRE_MODELS_ROOT in .env or start_all.sh)
-    data_root: Path = Path(os.getenv("AIRE_DATA_ROOT", str(_REPO_ROOT / "runtime")))
-    models_root: Path = Path(os.getenv("AIRE_MODELS_ROOT", str(_REPO_ROOT / "models")))
+    # Explicit CORS origins (override via CORS_ORIGINS comma-separated or JSON array in .env)
+    cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: list(_DEFAULT_CORS_ORIGINS))
+
+    # Portable storage paths (override via AIRE_DATA_ROOT / DATA_ROOT and AIRE_MODELS_ROOT / MODELS_ROOT)
+    data_root: Path = Field(
+        default=_REPO_ROOT / "runtime",
+        validation_alias=AliasChoices("AIRE_DATA_ROOT", "DATA_ROOT"),
+    )
+    models_root: Path = Field(
+        default=_REPO_ROOT / "models",
+        validation_alias=AliasChoices("AIRE_MODELS_ROOT", "MODELS_ROOT"),
+    )
     plugins_dir: Path = _REPO_ROOT / "backend" / "plugins"
     frontend_dist_dir: Path = _REPO_ROOT / "frontend" / "dist"
 
@@ -45,20 +64,44 @@ class Settings(BaseSettings):
 
     # Embedding (local_cpu | cloud) - default local_cpu uses 0 GPU VRAM
     embedding_mode: str = "local_cpu"
-    local_embedding_model_path: str = os.getenv(
-        "LOCAL_EMBEDDING_MODEL_PATH",
-        str(Path(os.getenv("AIRE_MODELS_ROOT", str(_REPO_ROOT / "models"))) / "bge-small-zh-v1.5"),
-    )
+    local_embedding_model_path: str = ""
     cloud_embedding_base_url: str = ""
     cloud_embedding_api_key: str = ""
     cloud_embedding_model: str = "text-embedding-3-small"
 
-    # Optional token for /ws/edge hardware device connections (empty = allow LAN default admin binding)
+    # Static token for /ws/edge hardware device connections; when empty only loopback is allowed unless explicitly opted-in
     edge_api_token: str = ""
+    allow_unauthenticated_lan_edge: bool = False
 
     # JWT secret (auto-persisted to data_root/.jwt_secret if empty)
     jwt_secret: str = ""
     jwt_expire_hours: int = 24 * 14
+    _jwt_secret_root: Optional[Path] = PrivateAttr(default=None)
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, v: Any) -> list[str]:
+        if isinstance(v, list):
+            return [str(x).strip() for x in v if str(x).strip()]
+        if isinstance(v, str):
+            raw = v.strip()
+            if not raw:
+                return list(_DEFAULT_CORS_ORIGINS)
+            if raw.startswith("["):
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        return [str(x).strip() for x in parsed if str(x).strip()]
+                except Exception:
+                    pass
+            return [item.strip() for item in raw.split(",") if item.strip()]
+        return list(_DEFAULT_CORS_ORIGINS)
+
+    @model_validator(mode="after")
+    def _resolve_derived_paths(self) -> "Settings":
+        if not self.local_embedding_model_path:
+            self.local_embedding_model_path = str(self.models_root / "bge-small-zh-v1.5")
+        return self
 
     @property
     def db_path(self) -> Path:
@@ -90,11 +133,16 @@ class Settings(BaseSettings):
             p.mkdir(parents=True, exist_ok=True)
 
     def get_jwt_secret(self) -> str:
-        if self.jwt_secret:
+        # Return cached secret unless data_root was dynamically changed (e.g. in tests)
+        if self.jwt_secret and (self._jwt_secret_root is None or self._jwt_secret_root == self.data_root):
             return self.jwt_secret
         secret_file = self.data_root / ".jwt_secret"
         if secret_file.exists():
-            return secret_file.read_text(encoding="utf-8").strip()
+            secret = secret_file.read_text(encoding="utf-8").strip()
+            if secret:
+                self.jwt_secret = secret
+                self._jwt_secret_root = self.data_root
+                return secret
         secret = os.urandom(32).hex()
         self.data_root.mkdir(parents=True, exist_ok=True)
         secret_file.write_text(secret, encoding="utf-8")
@@ -102,6 +150,8 @@ class Settings(BaseSettings):
             os.chmod(secret_file, 0o600)
         except OSError:
             pass
+        self.jwt_secret = secret
+        self._jwt_secret_root = self.data_root
         return secret
 
 

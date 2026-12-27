@@ -7,15 +7,25 @@ export interface DuplexCallbacks {
   onMicLevel: (rms: number) => void;
   onSpeakerLevel: (rms: number) => void;
   onConnectionChange: (connected: boolean) => void;
+  onCallStateChange?: (active: boolean) => void;
   onError: (msg: string) => void;
 }
 
 export class DuplexAudioEngine {
   private ws: WebSocket | null = null;
+  private connectPromise: Promise<void> | null = null;
+  private rejectConnect: ((err: Error) => void) | null = null;
+  private pendingInit: { conversationId?: string; personaId?: string; voiceEnabled: boolean } | null = null;
+
   private audioCtx: AudioContext | null = null;
+  private audioInitPromise: Promise<void> | null = null;
+  private audioGen = 0;
   private micStream: MediaStream | null = null;
+  private micSourceNode: MediaStreamAudioSourceNode | null = null;
   private captureNode: AudioWorkletNode | null = null;
+  private zeroGainNode: GainNode | null = null;
   private playbackNode: AudioWorkletNode | null = null;
+
   private callbacks: DuplexCallbacks;
   private callActive = false;
   private muted = false;
@@ -34,46 +44,89 @@ export class DuplexAudioEngine {
     return this.callActive;
   }
 
+  private sendPendingInit(): void {
+    if (!this.pendingInit) return;
+    this.sendJson({
+      type: "session.init",
+      conversation_id: this.pendingInit.conversationId,
+      persona_id: this.pendingInit.personaId,
+      voice_enabled: this.pendingInit.voiceEnabled,
+    });
+  }
+
   async connect(conversationId?: string, personaId?: string, voiceEnabled = true): Promise<void> {
+    this.pendingInit = { conversationId, personaId, voiceEnabled };
+
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.sendJson({
-        type: "session.init",
-        conversation_id: conversationId,
-        persona_id: personaId,
-        voice_enabled: voiceEnabled,
-      });
+      this.sendPendingInit();
       return;
+    }
+
+    if (this.connectPromise) {
+      return this.connectPromise;
     }
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${window.location.host}/ws/voice`;
-    await new Promise<void>((resolve, reject) => {
+
+    const promise = new Promise<void>((resolve, reject) => {
+      let settled = false;
       const sock = new WebSocket(wsUrl);
       sock.binaryType = "arraybuffer";
       this.ws = sock;
 
+      const finishReject = (err: Error) => {
+        if (!settled) {
+          settled = true;
+          this.rejectConnect = null;
+          this.connectPromise = null;
+          reject(err);
+        }
+      };
+
+      this.rejectConnect = finishReject;
+
       sock.onopen = () => {
+        if (this.ws !== sock) {
+          try {
+            sock.close();
+          } catch {
+            // ignore
+          }
+          finishReject(new Error("WebSocket superseded"));
+          return;
+        }
+        settled = true;
+        this.rejectConnect = null;
+        this.connectPromise = null;
         this.callbacks.onConnectionChange(true);
-        this.sendJson({
-          type: "session.init",
-          conversation_id: conversationId,
-          persona_id: personaId,
-          voice_enabled: voiceEnabled,
-        });
+        this.sendPendingInit();
         resolve();
       };
 
       sock.onerror = () => {
+        if (this.ws !== sock) return;
         this.callbacks.onError("WebSocket 连接失败，请确认后端服务运行中");
-        reject(new Error("WebSocket error"));
+        finishReject(new Error("WebSocket error"));
       };
 
       sock.onclose = () => {
-        this.callbacks.onConnectionChange(false);
+        if (this.ws !== sock) return;
         this.ws = null;
+        this.connectPromise = null;
+        this.rejectConnect = null;
+        if (!settled) {
+          settled = true;
+          reject(new Error("WebSocket 连接在建立前关闭"));
+        }
+        if (this.callActive) {
+          this.stopVoiceCall();
+        }
+        this.callbacks.onConnectionChange(false);
       };
 
       sock.onmessage = (ev) => {
+        if (this.ws !== sock) return;
         if (ev.data instanceof ArrayBuffer) {
           this.handleBinaryAudio(ev.data);
           return;
@@ -99,42 +152,64 @@ export class DuplexAudioEngine {
         }
       };
     });
+
+    this.connectPromise = promise;
+    return promise;
   }
 
   private async ensureAudioContext(): Promise<void> {
-    if (!this.audioCtx) {
-      this.audioCtx = new AudioContext({ latencyHint: "interactive" });
-      await this.audioCtx.audioWorklet.addModule("/worklets/duplex-audio-worklet.js?v=4");
-      this.playbackNode = new AudioWorkletNode(this.audioCtx, "pcm-playback-processor", {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-      });
-      this.playbackNode.connect(this.audioCtx.destination);
-      this.playbackNode.port.postMessage({ type: "config", sampleRate: this.sourceSampleRate });
-      this.playbackNode.port.onmessage = (ev) => {
-        if (ev.data?.type === "level") {
-          this.callbacks.onSpeakerLevel(ev.data.rms);
-        } else if (ev.data?.type === "playback_state") {
-          this.sendJson({
-            type: "audio.playback_state",
-            playing: Boolean(ev.data.playing),
-            turn_id: Number(ev.data.turnId || 0),
-          });
-        }
-      };
-      if (this.pendingAudio.length > 0) {
-        const queued = this.pendingAudio;
-        this.pendingAudio = [];
-        for (const item of queued) {
-          this.playbackNode.port.postMessage(
-            { type: "audio", turnId: item.turnId, buffer: item.buffer },
-            [item.buffer]
-          );
-        }
+    if (!this.audioCtx || !this.playbackNode) {
+      if (!this.audioInitPromise) {
+        const gen = this.audioGen;
+        this.audioInitPromise = (async () => {
+          const ctx = new AudioContext({ latencyHint: "interactive" });
+          try {
+            await ctx.audioWorklet.addModule("/worklets/duplex-audio-worklet.js?v=5");
+            if (this.audioGen !== gen) {
+              ctx.close().catch(() => {});
+              return;
+            }
+            const node = new AudioWorkletNode(ctx, "pcm-playback-processor", {
+              numberOfInputs: 0,
+              numberOfOutputs: 1,
+              outputChannelCount: [2],
+            });
+            node.connect(ctx.destination);
+            node.port.postMessage({ type: "config", sampleRate: this.sourceSampleRate });
+            node.port.onmessage = (ev) => {
+              if (ev.data?.type === "level") {
+                this.callbacks.onSpeakerLevel(ev.data.rms);
+              } else if (ev.data?.type === "playback_state") {
+                this.sendJson({
+                  type: "audio.playback_state",
+                  playing: Boolean(ev.data.playing),
+                  turn_id: Number(ev.data.turnId || 0),
+                });
+              }
+            };
+            this.audioCtx = ctx;
+            this.playbackNode = node;
+            if (this.pendingAudio.length > 0) {
+              const queued = this.pendingAudio;
+              this.pendingAudio = [];
+              for (const item of queued) {
+                node.port.postMessage(
+                  { type: "audio", turnId: item.turnId, buffer: item.buffer },
+                  [item.buffer]
+                );
+              }
+            }
+          } catch (err) {
+            ctx.close().catch(() => {});
+            throw err;
+          } finally {
+            this.audioInitPromise = null;
+          }
+        })();
       }
+      await this.audioInitPromise;
     }
-    if (this.audioCtx.state === "suspended") {
+    if (this.audioCtx && this.audioCtx.state !== "running") {
       await this.audioCtx.resume();
     }
   }
@@ -212,39 +287,81 @@ export class DuplexAudioEngine {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error("浏览器未开放麦克风 API：请通过 HTTPS (Tailscale) 或 http://localhost:8000 (SSH 转发) 访问。");
     }
-    this.micStream = await this.acquireMicStream(deviceId);
-    await this.ensureAudioContext();
-    const src = this.audioCtx!.createMediaStreamSource(this.micStream);
-    this.captureNode = new AudioWorkletNode(this.audioCtx!, "pcm-capture-processor");
-    this.captureNode.port.onmessage = (ev) => {
-      if (ev.data?.type === "pcm") {
-        this.callbacks.onMicLevel(ev.data.rms);
-        if (this.ws && this.ws.readyState === WebSocket.OPEN && this.callActive && !this.muted) {
-          this.ws.send(ev.data.buffer);
-        }
+    if (this.callActive || this.micStream) {
+      this.stopVoiceCall();
+    }
+    const stream = await this.acquireMicStream(deviceId);
+    this.micStream = stream;
+    try {
+      await this.ensureAudioContext();
+      if (!this.audioCtx) {
+        throw new Error("音频引擎已关闭，请重试");
       }
-    };
-    // Connect to a muted gain node so AudioWorklet stays alive without mic loopback echo
-    const zeroGain = this.audioCtx!.createGain();
-    zeroGain.gain.value = 0;
-    src.connect(this.captureNode);
-    this.captureNode.connect(zeroGain);
-    zeroGain.connect(this.audioCtx!.destination);
-    this.callActive = true;
-    this.muted = false;
+      const src = this.audioCtx.createMediaStreamSource(stream);
+      const capture = new AudioWorkletNode(this.audioCtx, "pcm-capture-processor");
+      capture.port.onmessage = (ev) => {
+        if (ev.data?.type === "pcm") {
+          this.callbacks.onMicLevel(ev.data.rms);
+          if (this.ws && this.ws.readyState === WebSocket.OPEN && this.callActive && !this.muted) {
+            this.ws.send(ev.data.buffer);
+          }
+        }
+      };
+      // Connect to a muted gain node so AudioWorklet stays alive without mic loopback echo
+      const zeroGain = this.audioCtx.createGain();
+      zeroGain.gain.value = 0;
+      src.connect(capture);
+      capture.connect(zeroGain);
+      zeroGain.connect(this.audioCtx.destination);
+      this.micSourceNode = src;
+      this.captureNode = capture;
+      this.zeroGainNode = zeroGain;
+      this.callActive = true;
+      this.muted = false;
+      this.callbacks.onCallStateChange?.(true);
+    } catch (err) {
+      this.stopVoiceCall();
+      throw err;
+    }
   }
 
   stopVoiceCall(): void {
+    const wasActive = this.callActive;
     this.callActive = false;
+    this.muted = false;
+    if (this.micSourceNode) {
+      try {
+        this.micSourceNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.micSourceNode = null;
+    }
     if (this.captureNode) {
-      this.captureNode.disconnect();
+      this.captureNode.port.onmessage = null;
+      try {
+        this.captureNode.disconnect();
+      } catch {
+        // ignore
+      }
       this.captureNode = null;
+    }
+    if (this.zeroGainNode) {
+      try {
+        this.zeroGainNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.zeroGainNode = null;
     }
     if (this.micStream) {
       this.micStream.getTracks().forEach((t) => t.stop());
       this.micStream = null;
     }
     this.callbacks.onMicLevel(0);
+    if (wasActive) {
+      this.callbacks.onCallStateChange?.(false);
+    }
   }
 
   setMuted(muted: boolean): void {
@@ -256,6 +373,7 @@ export class DuplexAudioEngine {
   }
 
   flushPlayback(turnId?: number): void {
+    this.pendingAudio = [];
     if (this.playbackNode) {
       this.playbackNode.port.postMessage({ type: "flush", turnId });
     }
@@ -273,17 +391,51 @@ export class DuplexAudioEngine {
     const turnId = view.getUint32(0, true);
     const pcmSlice = buf.slice(4);
     if (this.playbackNode) {
+      if (this.audioCtx && this.audioCtx.state !== "running") {
+        this.audioCtx.resume().catch(() => {});
+      }
       this.playbackNode.port.postMessage({ type: "audio", turnId, buffer: pcmSlice }, [pcmSlice]);
-    } else if (this.pendingAudio.length < 200) {
-      this.pendingAudio.push({ turnId, buffer: pcmSlice });
+    } else {
+      if (this.pendingAudio.length < 200) {
+        this.pendingAudio.push({ turnId, buffer: pcmSlice });
+      }
+      this.ensureAudioContext().catch(() => {});
     }
   }
 
   disconnect(): void {
+    this.audioGen++;
     this.stopVoiceCall();
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
+    this.pendingAudio = [];
+    if (this.playbackNode) {
+      this.playbackNode.port.onmessage = null;
+      try {
+        this.playbackNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.playbackNode = null;
     }
+    if (this.audioCtx) {
+      this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
+    this.audioInitPromise = null;
+    if (this.rejectConnect) {
+      const rej = this.rejectConnect;
+      this.rejectConnect = null;
+      rej(new Error("WebSocket disconnected"));
+    }
+    this.connectPromise = null;
+    if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
+      try {
+        sock.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.callbacks.onSpeakerLevel(0);
   }
 }

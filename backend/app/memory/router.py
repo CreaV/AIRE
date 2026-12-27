@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.security import get_current_user
 from app.db.database import get_db
-from app.db.models import MemoryItem, User
+from app.db.models import MemoryItem, Persona, User
 from app.memory.service import serialize_memory
 
 router = APIRouter(prefix="/api/memories", tags=["memory"])
@@ -27,10 +27,10 @@ class MemoryCreate(BaseModel):
 
 
 class MemoryUpdate(BaseModel):
-    content: Optional[str] = None
+    content: Optional[str] = Field(default=None, min_length=1, max_length=1000)
     persona_id: Optional[str] = "__KEEP__"
     category: Optional[str] = None
-    importance: Optional[float] = None
+    importance: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     pinned: Optional[bool] = None
 
 
@@ -67,12 +67,24 @@ async def create_memory(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    clean_content = req.content.strip()
+    if not clean_content:
+        raise HTTPException(status_code=400, detail="记忆内容不能为空")
+    persona_id = req.persona_id or None
+    if persona_id is not None:
+        owned = (
+            await db.execute(
+                select(Persona.id).where(Persona.id == persona_id, Persona.user_id == user.id)
+            )
+        ).scalar_one_or_none()
+        if not owned:
+            raise HTTPException(status_code=404, detail="人设不存在")
     item = MemoryItem(
         user_id=user.id,
-        persona_id=req.persona_id or None,
+        persona_id=persona_id,
         tier=req.tier,
         category=req.category,
-        content=req.content.strip(),
+        content=clean_content,
         importance=req.importance,
         pinned=req.pinned,
     )
@@ -95,9 +107,21 @@ async def update_memory(
     if not m:
         raise HTTPException(status_code=404, detail="记忆条目不存在")
     if req.content is not None:
-        m.content = req.content.strip()
+        clean_content = req.content.strip()
+        if not clean_content:
+            raise HTTPException(status_code=400, detail="记忆内容不能为空")
+        m.content = clean_content
     if req.persona_id != "__KEEP__":
-        m.persona_id = req.persona_id or None
+        target_pid = req.persona_id or None
+        if target_pid is not None:
+            owned = (
+                await db.execute(
+                    select(Persona.id).where(Persona.id == target_pid, Persona.user_id == user.id)
+                )
+            ).scalar_one_or_none()
+            if not owned:
+                raise HTTPException(status_code=404, detail="人设不存在")
+        m.persona_id = target_pid
     if req.category is not None:
         m.category = req.category
     if req.importance is not None:

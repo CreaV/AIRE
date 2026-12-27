@@ -71,6 +71,16 @@ _engine_desc: str = "loading"
 _infer_lock = asyncio.Lock()
 _voice_registry: dict[str, tuple[str, str, bool]] = {}  # voice_id -> (ref_audio_path, ref_text, xvec_only)
 _default_sample_rate: int = 24000
+_vram_cache_mb: float = 0.0
+_vram_cache_ts: float = 0.0
+_VRAM_CACHE_TTL_SEC: float = 5.0
+
+
+def _validate_voice_id(voice_id: str) -> str:
+    vid = (voice_id or "").strip()
+    if not vid or ".." in vid or "/" in vid or "\\" in vid or "\x00" in vid:
+        raise ValueError(f"Invalid voice_id: {voice_id!r}")
+    return vid
 
 
 class PrepareVoiceRequest(BaseModel):
@@ -112,6 +122,7 @@ def _resolve_voice(
     ref_text: Optional[str],
     xvec_only: bool,
 ) -> tuple[str, str, bool]:
+    req_voice = _validate_voice_id(req_voice)
     if ref_audio_path and os.path.exists(ref_audio_path):
         rtxt = (ref_text or "").strip()
         use_xvec = xvec_only or (not rtxt)
@@ -124,7 +135,9 @@ def _resolve_voice(
             return p, t, xv
 
     preset_dir = TTS_VOICES_DIR / "presets"
-    wav_path = preset_dir / f"{req_voice}.wav"
+    wav_path = (preset_dir / f"{req_voice}.wav").resolve()
+    if not wav_path.is_relative_to(preset_dir.resolve()):
+        raise ValueError(f"Invalid voice_id path traversal: {req_voice!r}")
     if wav_path.exists():
         txt_path = wav_path.with_suffix(".txt")
         rtxt = txt_path.read_text(encoding="utf-8").strip() if txt_path.exists() else ""
@@ -308,9 +321,20 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="FasterQwen3-TTS-12Hz-0.6B-Base Service", lifespan=lifespan)
 
 
+async def _get_vram_mb_cached() -> float:
+    global _vram_cache_mb, _vram_cache_ts
+    now = time.monotonic()
+    if _vram_cache_ts > 0.0 and (now - _vram_cache_ts) < _VRAM_CACHE_TTL_SEC:
+        return _vram_cache_mb
+    val = await asyncio.to_thread(_proc_vram_mb)
+    _vram_cache_mb = val
+    _vram_cache_ts = time.monotonic()
+    return val
+
+
 @app.get("/health")
 async def health():
-    vram_mb = _proc_vram_mb()
+    vram_mb = await _get_vram_mb_cached()
     return {
         "status": "ok" if _model is not None else "loading",
         "engine": _engine_desc,
@@ -327,27 +351,35 @@ async def health():
 async def prepare_voice(req: PrepareVoiceRequest):
     if _model is None:
         raise HTTPException(status_code=503, detail="TTS model not ready")
+    try:
+        vid = _validate_voice_id(req.voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not os.path.exists(req.ref_audio_path):
         raise HTTPException(status_code=404, detail="Reference audio file not found")
     t0 = time.perf_counter()
     async with _infer_lock:
         await asyncio.to_thread(
             _prewarm_voice_sync,
-            req.voice_id,
+            vid,
             req.ref_audio_path,
             req.ref_text.strip(),
             req.x_vector_only_mode,
         )
     return {
         "status": "cached",
-        "voice_id": req.voice_id,
+        "voice_id": vid,
         "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
 
 
 @app.delete("/v1/voices/{voice_id}")
 async def evict_voice(voice_id: str):
-    existed = _voice_registry.pop(voice_id, None) is not None
+    try:
+        vid = _validate_voice_id(voice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    existed = _voice_registry.pop(vid, None) is not None
     return {"status": "evicted", "removed": 1 if existed else 0}
 
 
@@ -357,8 +389,11 @@ async def audio_speech(req: SpeechRequest):
         raise HTTPException(status_code=503, detail="TTS model not ready")
     t0 = time.perf_counter()
     try:
+        _validate_voice_id(req.voice)
         async with _infer_lock:
             wav, sr = await asyncio.to_thread(_synthesize_full_sync, req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     latency_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -394,6 +429,8 @@ async def audio_speech_stream(req: SpeechRequest, http_request: Request):
         ref_path, ref_text, use_xvec = _resolve_voice(
             req.voice, req.ref_audio_path, req.ref_text, req.x_vector_only_mode
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -406,6 +443,22 @@ async def audio_speech_stream(req: SpeechRequest, http_request: Request):
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[Optional[bytes]] = asyncio.Queue(maxsize=24)
         stop_ev = threading.Event()
+
+        def _put_chunk(item: Optional[bytes]) -> bool:
+            """Put PCM chunk onto asyncio queue using short 0.25s timeouts so barge-in never freezes _infer_lock."""
+            while not stop_ev.is_set():
+                fut = asyncio.run_coroutine_threadsafe(
+                    asyncio.wait_for(q.put(item), timeout=0.25),
+                    loop,
+                )
+                try:
+                    fut.result(timeout=0.5)
+                    return True
+                except (asyncio.TimeoutError, TimeoutError):
+                    continue
+                except Exception:
+                    return False
+            return False
 
         def _producer() -> None:
             try:
@@ -444,23 +497,40 @@ async def audio_speech_stream(req: SpeechRequest, http_request: Request):
                     if first_chunk:
                         pcm = _float_to_pcm16(arr, fade_in=True, fade_out=False)
                         first_chunk = False
-                        if pcm:
-                            asyncio.run_coroutine_threadsafe(q.put(pcm), loop).result(timeout=10.0)
+                        if pcm and not _put_chunk(pcm):
+                            break
                     else:
                         if prev_chunk is not None:
                             pcm = _float_to_pcm16(prev_chunk, fade_in=False, fade_out=False)
-                            if pcm:
-                                asyncio.run_coroutine_threadsafe(q.put(pcm), loop).result(timeout=10.0)
+                            if pcm and not _put_chunk(pcm):
+                                break
                         prev_chunk = arr
 
                 if prev_chunk is not None and not stop_ev.is_set():
                     pcm = _float_to_pcm16(prev_chunk, fade_in=False, fade_out=True)
                     if pcm:
-                        asyncio.run_coroutine_threadsafe(q.put(pcm), loop).result(timeout=10.0)
+                        _put_chunk(pcm)
             except Exception as exc:
                 print(f"[TTS-FAST] stream error: {exc}", flush=True)
             finally:
-                asyncio.run_coroutine_threadsafe(q.put(None), loop)
+                if not stop_ev.is_set():
+                    _put_chunk(None)
+                else:
+                    def _drain_and_eof() -> None:
+                        while not q.empty():
+                            try:
+                                q.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                        try:
+                            q.put_nowait(None)
+                        except asyncio.QueueFull:
+                            pass
+
+                    try:
+                        loop.call_soon_threadsafe(_drain_and_eof)
+                    except Exception:
+                        pass
 
         async with _infer_lock:
             if await http_request.is_disconnected():
@@ -477,6 +547,11 @@ async def audio_speech_stream(req: SpeechRequest, http_request: Request):
                     yield chunk
             finally:
                 stop_ev.set()
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
                 await prod_task
 
     return StreamingResponse(

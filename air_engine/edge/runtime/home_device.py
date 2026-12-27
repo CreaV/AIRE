@@ -44,8 +44,14 @@ class HomeDeviceRuntime:
         asr_cloud_fallback_min_chars: int = 1,
         barge_in_min_speech_frames: int = 5,
         speaker_verifier: Any = None,
+        edge_token: str | None = None,
+        session_context: dict[str, Any] | None = None,
     ) -> None:
-        self.gateway = GatewayClient(gateway_url)
+        self.gateway = GatewayClient(
+            gateway_url,
+            edge_token=edge_token,
+            session_context=session_context,
+        )
         self.vad = VadStateMachine()
         self.vad_detector = vad_detector or EnergyVadDetector()
         self.jitter_buffer = JitterBuffer()
@@ -245,7 +251,6 @@ class HomeDeviceRuntime:
 
         if event_type == ServerEventType.RESPONSE_CREATED:
             self.wake_session.touch()
-            self._is_playing_remote_audio = True
             return
 
         if event_type == ServerEventType.RESPONSE_AUDIO_DELTA:
@@ -260,6 +265,13 @@ class HomeDeviceRuntime:
 
         if event_type == ServerEventType.RESPONSE_TEXT_DELTA:
             self.wake_session.touch()
+            return
+
+        if event_type in (ServerEventType.RESPONSE_DONE, ServerEventType.ERROR):
+            self.wake_session.touch()
+            self._is_playing_remote_audio = False
+            self.jitter_buffer.clear()
+            return
 
     # Plausible Mandarin speech runs roughly 3-5 chars/second; transcripts far
     # outside this band mean the edge ASR mis-heard (too few chars for a long

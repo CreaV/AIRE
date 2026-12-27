@@ -13,7 +13,10 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
   const [mcpServers, setMcpServers] = useState<any[]>([]);
   const [httpTools, setHttpTools] = useState<any[]>([]);
   const [pipelines, setPipelines] = useState<any[]>([]);
-  const [msg, setMsg] = useState("");
+  const [banner, setBanner] = useState<{ type: "ok" | "error"; text: string } | null>(null);
+
+  const showOk = (text: string) => setBanner({ type: "ok", text });
+  const showErr = (text: string) => setBanner({ type: "error", text });
 
   // MCP form
   const [mcpName, setMcpName] = useState("");
@@ -50,14 +53,18 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
   );
 
   const loadAll = async () => {
-    const [m, h, p] = await Promise.all([
-      apiFetch<{ servers: any[] }>("/api/tools/mcp"),
-      apiFetch<{ http_tools: any[] }>("/api/tools/http"),
-      apiFetch<{ pipelines: any[] }>("/api/tools/pipelines"),
-    ]);
-    setMcpServers(m.servers);
-    setHttpTools(h.http_tools);
-    setPipelines(p.pipelines);
+    try {
+      const [m, h, p] = await Promise.all([
+        apiFetch<{ servers: any[] }>("/api/tools/mcp"),
+        apiFetch<{ http_tools: any[] }>("/api/tools/http"),
+        apiFetch<{ pipelines: any[] }>("/api/tools/pipelines"),
+      ]);
+      setMcpServers(m.servers);
+      setHttpTools(h.http_tools);
+      setPipelines(p.pipelines);
+    } catch (err: any) {
+      showErr(`加载工具配置失败：${err?.message || String(err)}`);
+    }
   };
 
   useEffect(() => {
@@ -65,25 +72,39 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
   }, []);
 
   const updatePolicy = async (t: ToolItem, patch: Partial<{ enabled: boolean; require_confirm: boolean }>) => {
-    await apiFetch(`/api/tools/policy/${encodeURIComponent(t.name)}`, {
-      method: "PUT",
-      body: JSON.stringify({
-        enabled: patch.enabled ?? t.enabled,
-        require_confirm: patch.require_confirm ?? t.require_confirm,
-      }),
-    });
-    onToolsChanged();
+    setBanner(null);
+    try {
+      await apiFetch(`/api/tools/policy/${encodeURIComponent(t.name)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: patch.enabled ?? t.enabled,
+          require_confirm: patch.require_confirm ?? t.require_confirm,
+        }),
+      });
+      onToolsChanged();
+    } catch (err: any) {
+      showErr(`更新工具策略失败：${err?.message || String(err)}`);
+    }
   };
 
   const reloadPlugins = async () => {
-    const res = await apiFetch<{ loaded: any[] }>("/api/tools/plugins/reload", { method: "POST" });
-    setMsg(`已热重载 Python 插件 (${res.loaded.length} 个): ${res.loaded.map((x) => `${x.name}[${x.status}]`).join(", ")}`);
-    onToolsChanged();
+    setBanner(null);
+    try {
+      const res = await apiFetch<{ loaded: any[] }>("/api/tools/plugins/reload", { method: "POST" });
+      showOk(
+        `已热重载 Python 插件 (${res.loaded.length} 个): ${res.loaded
+          .map((x) => `${x.name}[${x.status}]`)
+          .join(", ")}`
+      );
+      onToolsChanged();
+    } catch (err: any) {
+      showErr(`热重载插件失败：${err?.message || String(err)}`);
+    }
   };
 
   const addMcp = async (e: React.FormEvent) => {
     e.preventDefault();
-    setMsg("");
+    setBanner(null);
     try {
       const res = await apiFetch<{ server: any }>("/api/tools/mcp", {
         method: "POST",
@@ -97,21 +118,45 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
           require_confirm: mcpConfirm,
         }),
       });
-      setMsg(`MCP Server 已添加，状态：${res.server.last_status}`);
+      showOk(`MCP Server 已添加，状态：${res.server.last_status}`);
       setMcpName("");
       setMcpUrl("");
       setMcpCmd("");
       setMcpArgs("");
-      loadAll();
+      await loadAll();
       onToolsChanged();
     } catch (err: any) {
-      setMsg(`添加失败: ${err.message}`);
+      showErr(`添加失败: ${err?.message || String(err)}`);
+    }
+  };
+
+  const syncMcp = async (serverId: string) => {
+    setBanner(null);
+    try {
+      await apiFetch(`/api/tools/mcp/${serverId}/sync`, { method: "POST" });
+      showOk("MCP 工具目录已重新同步");
+      await loadAll();
+      onToolsChanged();
+    } catch (err: any) {
+      showErr(`重同步 MCP 失败：${err?.message || String(err)}`);
+    }
+  };
+
+  const deleteMcp = async (serverId: string) => {
+    setBanner(null);
+    try {
+      await apiFetch(`/api/tools/mcp/${serverId}`, { method: "DELETE" });
+      showOk("MCP Server 已删除");
+      await loadAll();
+      onToolsChanged();
+    } catch (err: any) {
+      showErr(`删除 MCP 失败：${err?.message || String(err)}`);
     }
   };
 
   const addHttpTool = async (e: React.FormEvent) => {
     e.preventDefault();
-    setMsg("");
+    setBanner(null);
     try {
       const parsedSchema = JSON.parse(httpSchema);
       await apiFetch("/api/tools/http", {
@@ -125,20 +170,32 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
           require_confirm: httpConfirm,
         }),
       });
-      setMsg(`HTTP 工具 ${httpName} 已注册`);
+      showOk(`HTTP 工具 ${httpName} 已注册`);
       setHttpName("");
       setHttpDesc("");
       setHttpUrl("");
-      loadAll();
+      await loadAll();
       onToolsChanged();
     } catch (err: any) {
-      setMsg(`注册失败: ${err.message}`);
+      showErr(`注册失败: ${err?.message || String(err)}`);
+    }
+  };
+
+  const deleteHttpTool = async (toolId: string) => {
+    setBanner(null);
+    try {
+      await apiFetch(`/api/tools/http/${toolId}`, { method: "DELETE" });
+      showOk("HTTP 工具已删除");
+      await loadAll();
+      onToolsChanged();
+    } catch (err: any) {
+      showErr(`删除 HTTP 工具失败：${err?.message || String(err)}`);
     }
   };
 
   const addPipeline = async (e: React.FormEvent) => {
     e.preventDefault();
-    setMsg("");
+    setBanner(null);
     try {
       const steps = JSON.parse(plStepsJson);
       await apiFetch("/api/tools/pipelines", {
@@ -150,14 +207,26 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
           steps,
         }),
       });
-      setMsg(`可复用流水线 ${plName} 已保存，现在可直接通过语音调用！`);
+      showOk(`可复用流水线 ${plName} 已保存，现在可直接通过语音调用！`);
       setPlName("");
       setPlDesc("");
       setPlTrigger("");
-      loadAll();
+      await loadAll();
       onToolsChanged();
     } catch (err: any) {
-      setMsg(`保存失败: ${err.message}`);
+      showErr(`保存失败: ${err?.message || String(err)}`);
+    }
+  };
+
+  const deletePipeline = async (pipelineId: string) => {
+    setBanner(null);
+    try {
+      await apiFetch(`/api/tools/pipelines/${pipelineId}`, { method: "DELETE" });
+      showOk("流水线已删除");
+      await loadAll();
+      onToolsChanged();
+    } catch (err: any) {
+      showErr(`删除流水线失败：${err?.message || String(err)}`);
     }
   };
 
@@ -183,6 +252,7 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
           ].map(([k, label]) => (
             <button
               key={k}
+              type="button"
               onClick={() => setTab(k as any)}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
                 tab === k ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
@@ -194,9 +264,22 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
         </div>
       </div>
 
-      {msg && (
-        <div className="rounded-xl bg-cyan-500/10 border border-cyan-500/30 px-4 py-2.5 text-xs text-cyan-200">
-          {msg}
+      {banner && (
+        <div
+          className={`rounded-xl px-4 py-2.5 text-xs border flex items-center justify-between gap-2 ${
+            banner.type === "error"
+              ? "bg-rose-500/10 border-rose-500/30 text-rose-200"
+              : "bg-emerald-500/10 border-emerald-500/30 text-emerald-200"
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="opacity-70 hover:opacity-100 shrink-0"
+          >
+            关闭
+          </button>
         </div>
       )}
 
@@ -210,6 +293,7 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
                 点击右侧即可热重载。
               </span>
               <button
+                type="button"
                 onClick={reloadPlugins}
                 className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white flex items-center gap-1.5"
               >
@@ -342,7 +426,9 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
                   <div className="font-medium text-white flex items-center gap-2">
                     <span>{s.name}</span>
                     <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-cyan-300">{s.transport}</span>
-                    {s.is_global && <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-[10px] text-indigo-300">全局</span>}
+                    {s.is_global && (
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-[10px] text-indigo-300">全局</span>
+                    )}
                   </div>
                   <div className="text-slate-400">
                     {s.url || s.command} · 状态: <span className="text-emerald-300">{s.last_status}</span>
@@ -351,22 +437,16 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
                 </div>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={async () => {
-                      await apiFetch(`/api/tools/mcp/${s.id}/sync`, { method: "POST" });
-                      loadAll();
-                      onToolsChanged();
-                    }}
+                    type="button"
+                    onClick={() => syncMcp(s.id)}
                     className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200"
                   >
                     重同步
                   </button>
                   {s.can_delete && (
                     <button
-                      onClick={async () => {
-                        await apiFetch(`/api/tools/mcp/${s.id}`, { method: "DELETE" });
-                        loadAll();
-                        onToolsChanged();
-                      }}
+                      type="button"
+                      onClick={() => deleteMcp(s.id)}
                       className="p-1.5 text-slate-500 hover:text-rose-400"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -455,11 +535,8 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
                 </div>
                 {h.can_delete && (
                   <button
-                    onClick={async () => {
-                      await apiFetch(`/api/tools/http/${h.id}`, { method: "DELETE" });
-                      loadAll();
-                      onToolsChanged();
-                    }}
+                    type="button"
+                    onClick={() => deleteHttpTool(h.id)}
                     className="p-1.5 text-slate-500 hover:text-rose-400"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -529,11 +606,8 @@ export const ToolsStudio: React.FC<Props> = ({ user, tools, onToolsChanged }) =>
                   </div>
                 </div>
                 <button
-                  onClick={async () => {
-                    await apiFetch(`/api/tools/pipelines/${p.id}`, { method: "DELETE" });
-                    loadAll();
-                    onToolsChanged();
-                  }}
+                  type="button"
+                  onClick={() => deletePipeline(p.id)}
                   className="p-1.5 text-slate-500 hover:text-rose-400"
                 >
                   <Trash2 className="w-3.5 h-3.5" />

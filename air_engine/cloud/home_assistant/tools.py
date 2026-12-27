@@ -8,8 +8,19 @@ from air_engine.cloud.home_assistant.client import HomeAssistantClient
 
 
 class HomeAssistantToolRouter:
-    def __init__(self, client: HomeAssistantClient) -> None:
+    def __init__(
+        self,
+        client: HomeAssistantClient,
+        area_entity_map: dict[str, str] | str | None = None,
+    ) -> None:
         self.client = client
+        self._area_entity_map = _parse_area_entity_map(area_entity_map)
+
+    def _effective_area_entity_map(self) -> dict[str, str]:
+        mapping = _load_area_entity_map()
+        if self._area_entity_map:
+            mapping.update(self._area_entity_map)
+        return mapping
 
     async def handle_tool_call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "home_assistant.get_states":
@@ -30,7 +41,10 @@ class HomeAssistantToolRouter:
                     "error": "missing_domain_or_service",
                     "message": "Home Assistant service calls require domain and service.",
                 }
-            service_data = _resolve_service_data(arguments.get("service_data", {}))
+            service_data = _resolve_service_data(
+                arguments.get("service_data", {}),
+                area_entity_map=self._effective_area_entity_map(),
+            )
             target_error = _validate_service_target(service_data)
             if target_error:
                 return target_error
@@ -73,7 +87,10 @@ def _validate_service_target(service_data: dict[str, Any]) -> dict[str, Any] | N
     }
 
 
-def _resolve_service_data(service_data: dict[str, Any]) -> dict[str, Any]:
+def _resolve_service_data(
+    service_data: dict[str, Any],
+    area_entity_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
     resolved = dict(service_data)
     if any(key in resolved for key in ("entity_id", "area_id", "device_id")):
         return resolved
@@ -83,7 +100,11 @@ def _resolve_service_data(service_data: dict[str, Any]) -> dict[str, Any]:
     if not area or not domain:
         return resolved
 
-    entity_id = _entity_id_for_area_domain(str(area), str(domain))
+    entity_id = _entity_id_for_area_domain(
+        str(area),
+        str(domain),
+        area_entity_map=area_entity_map,
+    )
     if entity_id:
         resolved["entity_id"] = entity_id
         resolved.pop("area", None)
@@ -91,22 +112,30 @@ def _resolve_service_data(service_data: dict[str, Any]) -> dict[str, Any]:
     return resolved
 
 
-def _entity_id_for_area_domain(area: str, domain: str) -> str | None:
-    mapping = _load_area_entity_map()
+def _entity_id_for_area_domain(
+    area: str,
+    domain: str,
+    area_entity_map: dict[str, str] | None = None,
+) -> str | None:
+    mapping = area_entity_map if area_entity_map is not None else _load_area_entity_map()
     return mapping.get(f"{area}:{domain}") or mapping.get(area)
 
 
-def _load_area_entity_map() -> dict[str, str]:
-    raw_mapping = os.getenv("AIR_HA_AREA_ENTITY_MAP", "")
+def _parse_area_entity_map(raw_mapping: Any) -> dict[str, str]:
     if not raw_mapping:
         return {}
-    try:
-        parsed = json.loads(raw_mapping)
-    except json.JSONDecodeError:
+    if isinstance(raw_mapping, str):
+        try:
+            raw_mapping = json.loads(raw_mapping)
+        except json.JSONDecodeError:
+            return {}
+    if not isinstance(raw_mapping, dict):
         return {}
-    if not isinstance(parsed, dict):
-        return {}
-    return {str(key): str(value) for key, value in parsed.items()}
+    return {str(key): str(value) for key, value in raw_mapping.items()}
+
+
+def _load_area_entity_map() -> dict[str, str]:
+    return _parse_area_entity_map(os.getenv("AIR_HA_AREA_ENTITY_MAP", ""))
 
 
 def _search_states(

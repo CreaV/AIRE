@@ -17,24 +17,50 @@ import asyncio
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from typing import Any, AsyncIterator, Optional
+from urllib.parse import urlparse
 
 import httpx
 
 _PROJECT_RE = re.compile(r"/projects/([^/]+)/", re.IGNORECASE)
 _VERTEX_AUTH_CACHE: dict[str, tuple[Any, float]] = {}
+_VERTEX_AUTH_LOCK = threading.Lock()
 _SHARED_IPV4_CLIENT: Optional[httpx.AsyncClient] = None
 
 
 def is_vertex_ai_endpoint(base_url: str) -> bool:
-    return "aiplatform.googleapis.com" in (base_url or "").lower()
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    p = urlparse(raw)
+    if (p.scheme or "").lower() != "https":
+        return False
+    host = (p.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    if host == "aiplatform.googleapis.com":
+        return True
+    if host.endswith("-aiplatform.googleapis.com") and len(host) > len("-aiplatform.googleapis.com") and not host.startswith("-"):
+        return True
+    if host.endswith(".aiplatform.googleapis.com") and len(host) > len(".aiplatform.googleapis.com") and not host.startswith("."):
+        return True
+    return False
 
 
 def is_google_gemini_endpoint(base_url: str) -> bool:
-    low = (base_url or "").lower()
-    return ("aiplatform.googleapis.com" in low) or ("generativelanguage.googleapis.com" in low)
+    if is_vertex_ai_endpoint(base_url):
+        return True
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    p = urlparse(raw)
+    if (p.scheme or "").lower() != "https":
+        return False
+    host = (p.hostname or "").lower().rstrip(".")
+    return host == "generativelanguage.googleapis.com"
 
 
 def make_ipv4_httpx_client(timeout: float = 90.0) -> httpx.AsyncClient:
@@ -53,6 +79,14 @@ def get_shared_ipv4_httpx_client() -> httpx.AsyncClient:
     if _SHARED_IPV4_CLIENT is None or _SHARED_IPV4_CLIENT.is_closed:
         _SHARED_IPV4_CLIENT = make_ipv4_httpx_client(timeout=90.0)
     return _SHARED_IPV4_CLIENT
+
+
+async def close_shared_ipv4_client() -> None:
+    """Close persistent shared IPv4 HTTP client cleanly on server shutdown."""
+    global _SHARED_IPV4_CLIENT
+    if _SHARED_IPV4_CLIENT is not None and not _SHARED_IPV4_CLIENT.is_closed:
+        await _SHARED_IPV4_CLIENT.aclose()
+    _SHARED_IPV4_CLIENT = None
 
 
 async def warm_google_connection(base_url: str) -> None:
@@ -107,55 +141,56 @@ def _get_gcp_bearer_token_sync(credential_spec: str) -> str:
     if spec.startswith("ya29."):
         return spec
 
-    now = time.time()
-    cached = _VERTEX_AUTH_CACHE.get(spec)
-    if cached is not None:
-        creds, exp_ts = cached
-        if creds.valid and creds.token and now < exp_ts - 90:
-            return str(creds.token)
+    with _VERTEX_AUTH_LOCK:
+        now = time.time()
+        cached = _VERTEX_AUTH_CACHE.get(spec)
+        if cached is not None:
+            creds, exp_ts = cached
+            if creds.valid and creds.token and now < exp_ts - 90:
+                return str(creds.token)
 
-    try:
-        import google.auth
-        from google.auth.transport.requests import Request as GoogleAuthRequest
-        from google.oauth2 import service_account
-        import requests
-        import urllib3.util.connection as urllib3_cn
-    except ImportError as exc:
-        raise RuntimeError(
-            "使用 GCP Service Account JSON / ADC 凭证需要安装 google-auth 与 requests；"
-            "或者直接改用 GCP Vertex AI API Key（x-goog-api-key）。"
-        ) from exc
+        try:
+            import google.auth
+            from google.auth.transport.requests import Request as GoogleAuthRequest
+            from google.oauth2 import service_account
+            import requests
+            import urllib3.util.connection as urllib3_cn
+        except ImportError as exc:
+            raise RuntimeError(
+                "使用 GCP Service Account JSON / ADC 凭证需要安装 google-auth 与 requests；"
+                "或者直接改用 GCP Vertex AI API Key（x-goog-api-key）。"
+            ) from exc
 
-    scopes = ["https://www.googleapis.com/auth/cloud-platform"]
-    if cached is not None:
-        creds = cached[0]
-    elif spec.startswith("{"):
-        info = json.loads(spec)
-        if info.get("type") == "service_account":
-            creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+        scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+        if cached is not None:
+            creds = cached[0]
+        elif spec.startswith("{"):
+            info = json.loads(spec)
+            if info.get("type") == "service_account":
+                creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+            else:
+                creds, _ = google.auth.load_credentials_from_dict(info, scopes=scopes)
+        elif spec.upper() == "ADC":
+            creds, _ = google.auth.default(scopes=scopes)
+        elif os.path.exists(spec):
+            creds, _ = google.auth.load_credentials_from_file(spec, scopes=scopes)
         else:
-            creds, _ = google.auth.load_credentials_from_dict(info, scopes=scopes)
-    elif spec.upper() == "ADC":
-        creds, _ = google.auth.default(scopes=scopes)
-    elif os.path.exists(spec):
-        creds, _ = google.auth.load_credentials_from_file(spec, scopes=scopes)
-    else:
-        raise RuntimeError(f"无法识别的 GCP 凭证格式或文件不存在: {spec[:64]}")
+            raise RuntimeError(f"无法识别的 GCP 凭证格式或文件不存在: {spec[:64]}")
 
-    # Force IPv4 during OAuth token exchange on networks with broken IPv6 routes
-    orig_family = urllib3_cn.allowed_gai_family
-    try:
-        urllib3_cn.allowed_gai_family = lambda: 2  # socket.AF_INET
-        session = requests.Session()
-        creds.refresh(GoogleAuthRequest(session=session))
-    finally:
-        urllib3_cn.allowed_gai_family = orig_family
+        # Force IPv4 during OAuth token exchange on networks with broken IPv6 routes (serialized via _VERTEX_AUTH_LOCK)
+        orig_family = urllib3_cn.allowed_gai_family
+        try:
+            urllib3_cn.allowed_gai_family = lambda: 2  # socket.AF_INET
+            session = requests.Session()
+            creds.refresh(GoogleAuthRequest(session=session))
+        finally:
+            urllib3_cn.allowed_gai_family = orig_family
 
-    if not creds.token:
-        raise RuntimeError("GCP OAuth2 令牌刷新失败（未返回 access_token）")
-    exp_ts = creds.expiry.timestamp() if getattr(creds, "expiry", None) else (now + 3000)
-    _VERTEX_AUTH_CACHE[spec] = (creds, exp_ts)
-    return str(creds.token)
+        if not creds.token:
+            raise RuntimeError("GCP OAuth2 令牌刷新失败（未返回 access_token）")
+        exp_ts = creds.expiry.timestamp() if getattr(creds, "expiry", None) else (now + 3000)
+        _VERTEX_AUTH_CACHE[spec] = (creds, exp_ts)
+        return str(creds.token)
 
 
 async def build_google_auth_headers(base_url: str, api_key: str) -> dict[str, str]:
@@ -208,22 +243,90 @@ def _build_thinking_config(clean_model: str, requested_level: str) -> Optional[d
     return None
 
 
+_GEMINI_VALID_TYPES = frozenset({"STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY", "OBJECT"})
+
+
 def _clean_gemini_schema(schema: Any) -> Any:
     if not isinstance(schema, dict):
         return schema
-    allowed = {"type", "description", "enum", "items", "properties", "required"}
+
+    working = dict(schema)
+    nullable = bool(working.get("nullable", False))
+
+    # Normalize Pydantic v2 / FastMCP anyOf / oneOf union schemas (e.g. [{"type": "string"}, {"type": "null"}])
+    for union_key in ("anyOf", "oneOf"):
+        branches = working.get(union_key)
+        if isinstance(branches, list) and branches:
+            non_null: list[dict[str, Any]] = []
+            for br in branches:
+                if isinstance(br, dict):
+                    br_type = br.get("type")
+                    if br_type == "null" or (isinstance(br_type, list) and br_type == ["null"]):
+                        nullable = True
+                    else:
+                        non_null.append(br)
+            chosen = dict(non_null[0]) if non_null else {"type": "string"}
+            # Preserve outer description if branch lacks one
+            if "description" in working and "description" not in chosen:
+                chosen["description"] = working["description"]
+            working = chosen
+            break
+
+    allowed = {"type", "description", "enum", "items", "properties", "required", "nullable"}
     cleaned: dict[str, Any] = {}
-    for k, v in schema.items():
+    for k, v in working.items():
         if k not in allowed:
             continue
-        if k == "type" and isinstance(v, str):
-            cleaned[k] = v.upper()
+        if k == "type":
+            if isinstance(v, list):
+                non_null_types = [str(t).upper() for t in v if str(t).lower() != "null"]
+                if any(str(t).lower() == "null" for t in v):
+                    nullable = True
+                chosen_type = next((t for t in non_null_types if t in _GEMINI_VALID_TYPES), "STRING")
+                cleaned["type"] = chosen_type
+            elif isinstance(v, str):
+                up = v.upper()
+                if up == "NULL":
+                    nullable = True
+                    cleaned["type"] = "STRING"
+                elif up in _GEMINI_VALID_TYPES:
+                    cleaned["type"] = up
+                else:
+                    cleaned["type"] = "STRING"
         elif k == "properties" and isinstance(v, dict):
-            cleaned[k] = {pk: _clean_gemini_schema(pv) for pk, pv in v.items()}
+            cleaned["properties"] = {pk: _clean_gemini_schema(pv) for pk, pv in v.items()}
         elif k == "items":
-            cleaned[k] = _clean_gemini_schema(v)
+            cleaned["items"] = _clean_gemini_schema(v)
+        elif k == "required" and isinstance(v, list):
+            cleaned["required"] = [str(r) for r in v if isinstance(r, str)]
+        elif k == "nullable":
+            nullable = nullable or bool(v)
         else:
             cleaned[k] = v
+
+    if nullable:
+        cleaned["nullable"] = True
+
+    # Ensure ARRAY always has items
+    if cleaned.get("type") == "ARRAY" and "items" not in cleaned:
+        cleaned["items"] = {"type": "STRING"}
+
+    # Ensure OBJECT does not carry empty properties or dangling required keys
+    if cleaned.get("type") == "OBJECT" or "properties" in cleaned:
+        props = cleaned.get("properties")
+        if isinstance(props, dict) and props:
+            if "required" in cleaned:
+                valid_req = [r for r in cleaned["required"] if r in props]
+                if valid_req:
+                    cleaned["required"] = valid_req
+                else:
+                    cleaned.pop("required", None)
+        else:
+            cleaned.pop("properties", None)
+            cleaned.pop("required", None)
+    else:
+        cleaned.pop("required", None)
+
     return cleaned
 
 
@@ -239,9 +342,9 @@ def openai_tools_to_gemini_declarations(tool_schemas: list[dict[str, Any]]) -> l
             "description": fn.get("description") or name,
         }
         params = fn.get("parameters") or {}
-        props = params.get("properties") or {}
-        if props:
-            decl["parameters"] = _clean_gemini_schema(params)
+        cleaned_params = _clean_gemini_schema(params)
+        if isinstance(cleaned_params, dict) and cleaned_params.get("properties"):
+            decl["parameters"] = cleaned_params
         decls.append(decl)
     return decls
 

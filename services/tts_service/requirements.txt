@@ -1,0 +1,9 @@
+# AIRE FasterQwen3-TTS-12Hz-0.6B-Base Microservice Dependencies
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.9.0
+numpy>=1.26.0
+soundfile>=0.12.1
+torch>=2.4.0
+transformers>=4.48.0
+faster-qwen3-tts>=0.2.0

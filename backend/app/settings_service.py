@@ -80,12 +80,44 @@ async def resolve_user_llm_config(db: AsyncSession, user: Optional[User]) -> dic
     global_cfg = await get_system_setting(db, "global_llm", DEFAULT_GLOBAL_LLM)
     endpoints = await resolve_model_endpoints(db)
     merged = dict(global_cfg)
-    if user and user.llm_config_json:
+    user_cfg_raw = getattr(user, "llm_config_json", None) if user is not None else None
+    if user_cfg_raw:
         try:
-            u_cfg = json.loads(user.llm_config_json)
-            for k, v in u_cfg.items():
-                if v not in (None, ""):
-                    merged[k] = v
+            u_cfg = json.loads(user_cfg_raw)
+            if isinstance(u_cfg, dict):
+                global_base = (global_cfg.get("base_url") or "").strip().rstrip("/")
+                global_emb_base = (global_cfg.get("embedding_base_url") or "").strip().rstrip("/")
+                global_search_provider = (global_cfg.get("search_provider") or "").strip().lower()
+
+                for k, v in u_cfg.items():
+                    if v not in (None, ""):
+                        merged[k] = v
+
+                # Never inherit global admin API keys onto a user-overridden custom endpoint
+                user_base = (u_cfg.get("base_url") or "").strip().rstrip("/")
+                user_emb_base = (u_cfg.get("embedding_base_url") or "").strip().rstrip("/")
+
+                if user_base and user_base != global_base:
+                    merged["api_key"] = (u_cfg.get("api_key") or "").strip()
+                    if not global_emb_base and not user_emb_base:
+                        merged["embedding_api_key"] = (u_cfg.get("embedding_api_key") or "").strip()
+
+                if user_emb_base and user_emb_base != global_emb_base:
+                    merged["embedding_api_key"] = (u_cfg.get("embedding_api_key") or "").strip()
+
+                user_search_provider = (u_cfg.get("search_provider") or "").strip().lower()
+                if user_search_provider and user_search_provider != global_search_provider:
+                    merged["search_api_key"] = (u_cfg.get("search_api_key") or "").strip()
+
+                # Defense-in-depth: never let non-admin user-supplied credentials resolve to host ADC or local files
+                if getattr(user, "role", "user") != "admin":
+                    for k in ("api_key", "embedding_api_key"):
+                        u_val = (u_cfg.get(k) or "").strip()
+                        if u_val and (
+                            u_val.upper() == "ADC"
+                            or (not u_val.startswith("{") and (u_val.lower().endswith(".json") or "/" in u_val or "\\" in u_val))
+                        ):
+                            merged[k] = ""
         except Exception:
             pass
     local_root = (endpoints.get("local_llm_url") or settings.local_llm_url).rstrip("/")

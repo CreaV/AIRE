@@ -19,7 +19,7 @@ import numpy as np
 import soundfile as sf
 import torch
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import PlainTextResponse
 from qwen_asr import Qwen3ASRModel
 from qwen_asr.inference.utils import parse_asr_output
 from scipy.signal import resample_poly
@@ -62,6 +62,44 @@ _pids_buf: Optional[torch.Tensor] = None
 _engine_desc: str = "loading"
 _infer_lock = asyncio.Lock()
 
+MAX_AUDIO_BODY_BYTES = 15 * 1024 * 1024  # 15 MB
+_vram_cache: tuple[float, float] = (0.0, 0.0)
+_vram_cache_ts: float = 0.0
+_VRAM_CACHE_TTL_SEC: float = 5.0
+
+
+def _proc_vram_sync() -> tuple[float, float]:
+    if torch.cuda.is_available():
+        alloc = round(torch.cuda.memory_allocated() / 1024 / 1024, 1)
+        res = round(torch.cuda.memory_reserved() / 1024 / 1024, 1)
+        return alloc, res
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=2.0,
+        )
+        pid = str(os.getpid())
+        for line in out.strip().splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) == 2 and parts[0] == pid:
+                val = float(parts[1])
+                return val, val
+    except Exception:
+        pass
+    return 0.0, 0.0
+
+
+async def _get_vram_cached() -> tuple[float, float]:
+    global _vram_cache, _vram_cache_ts
+    now = time.monotonic()
+    if _vram_cache_ts > 0.0 and (now - _vram_cache_ts) < _VRAM_CACHE_TTL_SEC:
+        return _vram_cache
+    val = await asyncio.to_thread(_proc_vram_sync)
+    _vram_cache = val
+    _vram_cache_ts = time.monotonic()
+    return val
+
 
 def _normalize_language(language: Optional[str]) -> Optional[str]:
     if not language:
@@ -71,44 +109,74 @@ def _normalize_language(language: Optional[str]) -> Optional[str]:
 
 
 def _resample_to_16k(audio: np.ndarray, sr: int) -> np.ndarray:
+    sr = int(sr)
+    if not (8000 <= sr <= 96000):
+        raise ValueError(f"sample_rate must be between 8000 and 96000, got {sr}")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
     audio = audio.astype(np.float32, copy=False)
-    if sr == 16000:
+    if sr == 16000 or audio.size <= 1:
         return audio
     gcd = int(np.gcd(sr, 16000))
-    return resample_poly(audio, 16000 // gcd, sr // gcd).astype(np.float32)
+    up = 16000 // gcd
+    down = sr // gcd
+    if max(up, down) > 1000:
+        # Guard prime/pathological sample rates (e.g. 44101) from exploding polyphase FIR memory
+        n16 = max(1, int(round(audio.size * 16000 / sr)))
+        return np.interp(
+            np.linspace(0.0, 1.0, n16, endpoint=False),
+            np.linspace(0.0, 1.0, audio.size, endpoint=False),
+            audio,
+        ).astype(np.float32)
+    return resample_poly(audio, up, down).astype(np.float32)
+
+
+def _decode_pcm_and_resample(raw: bytes, sample_rate: int, encoding: str) -> np.ndarray:
+    if encoding == "int16":
+        if len(raw) % 2 != 0:
+            raw = raw[:-1]
+        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif encoding == "float32":
+        if len(raw) % 4 != 0:
+            raw = raw[: len(raw) - (len(raw) % 4)]
+        arr = np.frombuffer(raw, dtype=np.float32).copy()
+    else:
+        raise ValueError(f"Unsupported encoding: {encoding}")
+    return _resample_to_16k(arr, sample_rate)
 
 
 def _decode_audio_bytes(raw: bytes) -> tuple[np.ndarray, int]:
     try:
         data, sr = sf.read(io.BytesIO(raw), dtype="float32")
-        return _resample_to_16k(data, sr), 16000
+        return _resample_to_16k(data, int(sr)), 16000
     except Exception:
-        proc = subprocess.run(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                "pipe:0",
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-f",
-                "f32le",
-                "pipe:1",
-            ],
-            input=raw,
-            capture_output=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    "pipe:0",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-f",
+                    "f32le",
+                    "pipe:1",
+                ],
+                input=raw,
+                capture_output=True,
+                check=False,
+                timeout=20.0,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Audio decode via ffmpeg timed out") from exc
         if proc.returncode != 0 or not proc.stdout:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unable to decode audio payload: {proc.stderr.decode(errors='ignore')[:200]}",
+            raise ValueError(
+                f"Unable to decode audio payload: {proc.stderr.decode(errors='ignore')[:200]}"
             )
         arr = np.frombuffer(proc.stdout, dtype=np.float32).copy()
         return arr, 16000
@@ -262,11 +330,7 @@ app = FastAPI(title="Qwen3-ASR-0.6B Service", lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    vram_alloc = 0.0
-    vram_res = 0.0
-    if torch.cuda.is_available():
-        vram_alloc = round(torch.cuda.memory_allocated() / 1024 / 1024, 1)
-        vram_res = round(torch.cuda.memory_reserved() / 1024 / 1024, 1)
+    vram_alloc, vram_res = await _get_vram_cached()
     return {
         "status": "ok" if _model is not None else "loading",
         "engine": _engine_desc,
@@ -287,13 +351,18 @@ async def openai_transcriptions(
     if _model is None:
         raise HTTPException(status_code=503, detail="ASR model not ready")
     raw = await file.read()
-    audio_16k, _ = _decode_audio_bytes(raw)
+    if len(raw) > MAX_AUDIO_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Audio payload exceeds 15MB limit")
+    try:
+        audio_16k, _ = await asyncio.to_thread(_decode_audio_bytes, raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     t0 = time.perf_counter()
     async with _infer_lock:
         text, detected_lang = await asyncio.to_thread(_transcribe_sync, audio_16k, language)
     latency_ms = round((time.perf_counter() - t0) * 1000, 1)
     if response_format == "text":
-        return JSONResponse(content=text)
+        return PlainTextResponse(content=text)
     return {
         "text": text,
         "language": detected_lang,
@@ -309,23 +378,21 @@ async def transcribe_pcm(
     encoding: str = Query(default="int16"),
     language: Optional[str] = Query(default=None),
 ):
+    if not (8000 <= sample_rate <= 96000):
+        raise HTTPException(status_code=400, detail="sample_rate must be between 8000 and 96000")
+    if encoding not in ("int16", "float32"):
+        raise HTTPException(status_code=400, detail=f"Unsupported encoding: {encoding}")
     if _model is None:
         raise HTTPException(status_code=503, detail="ASR model not ready")
     raw = await request.body()
+    if len(raw) > MAX_AUDIO_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="Audio payload exceeds 15MB limit")
     if not raw:
         return {"text": "", "language": "", "latency_ms": 0.0}
-    if encoding == "int16":
-        if len(raw) % 2 != 0:
-            raw = raw[:-1]
-        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    elif encoding == "float32":
-        if len(raw) % 4 != 0:
-            raw = raw[: len(raw) - (len(raw) % 4)]
-        arr = np.frombuffer(raw, dtype=np.float32).copy()
-    else:
-        raise HTTPException(status_code=400, detail=f"Unsupported encoding: {encoding}")
-
-    audio_16k = _resample_to_16k(arr, sample_rate)
+    try:
+        audio_16k = await asyncio.to_thread(_decode_pcm_and_resample, raw, sample_rate, encoding)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     t0 = time.perf_counter()
     async with _infer_lock:
         text, detected_lang = await asyncio.to_thread(_transcribe_sync, audio_16k, language)

@@ -53,8 +53,15 @@ async def embed_texts(texts: list[str], llm_cfg: dict[str, Any]) -> list[list[fl
         return []
     mode = (llm_cfg.get("embedding_mode") or "local_cpu").lower()
     if mode == "cloud":
-        base_url = (llm_cfg.get("embedding_base_url") or llm_cfg.get("base_url") or "").rstrip("/")
-        api_key = llm_cfg.get("embedding_api_key") or llm_cfg.get("api_key") or ""
+        emb_base = (llm_cfg.get("embedding_base_url") or "").strip().rstrip("/")
+        llm_base = (llm_cfg.get("base_url") or "").strip().rstrip("/")
+        if emb_base and emb_base != llm_base:
+            # Never fall back to global/chat LLM api_key when embedding_base_url points to a different host
+            base_url = emb_base
+            api_key = (llm_cfg.get("embedding_api_key") or "").strip()
+        else:
+            base_url = emb_base or llm_base
+            api_key = (llm_cfg.get("embedding_api_key") or llm_cfg.get("api_key") or "").strip()
         model_name = llm_cfg.get("embedding_model") or "text-embedding-3-small"
         if base_url and api_key:
             async with httpx.AsyncClient(timeout=45.0) as client:

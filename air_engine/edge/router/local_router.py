@@ -52,7 +52,17 @@ class LocalIntentRouter:
                 message=f"Unsupported Home Assistant action: {request.action}",
             )
 
-        payload = await self.home_assistant.execute_intent(request.arguments)
+        if not getattr(self.home_assistant, "enabled", True):
+            return LocalRouteResult(handled=False)
+
+        try:
+            payload = await self.home_assistant.execute_intent(request.arguments)
+        except Exception as exc:  # noqa: BLE001
+            return LocalRouteResult(handled=False, payload={"error": str(exc)})
+
+        if isinstance(payload, dict) and (payload.get("enabled") is False or payload.get("error")):
+            return LocalRouteResult(handled=False, payload={"home_assistant": payload})
+
         return LocalRouteResult(
             handled=True,
             message="已执行",
@@ -66,12 +76,26 @@ class LocalIntentRouter:
                 message=f"Unsupported MQTT action: {request.action}",
             )
 
-        payload = await self.mqtt.publish(
-            topic=request.arguments["topic"],
-            payload=request.arguments.get("payload", ""),
-            qos=int(request.arguments.get("qos", 0)),
-            retain=bool(request.arguments.get("retain", False)),
-        )
+        if not getattr(self.mqtt, "enabled", True):
+            return LocalRouteResult(handled=False)
+
+        try:
+            payload = await self.mqtt.publish(
+                topic=request.arguments["topic"],
+                payload=request.arguments.get("payload", ""),
+                qos=int(request.arguments.get("qos", 0)),
+                retain=bool(request.arguments.get("retain", False)),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return LocalRouteResult(handled=False, payload={"error": str(exc)})
+
+        if isinstance(payload, dict) and (
+            payload.get("enabled") is False
+            or payload.get("error")
+            or payload.get("published") is False
+        ):
+            return LocalRouteResult(handled=False, payload={"mqtt": payload})
+
         return LocalRouteResult(
             handled=True,
             message="已发送",

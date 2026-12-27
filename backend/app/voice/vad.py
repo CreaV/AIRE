@@ -2,24 +2,9 @@
 
 from __future__ import annotations
 
-import threading
-from typing import Any
-
 import numpy as np
 import torch
 from silero_vad import load_silero_vad
-
-_vad_load_lock = threading.Lock()
-_shared_vad_onnx: Any = None
-
-
-def _get_silero_model():
-    global _shared_vad_onnx
-    if _shared_vad_onnx is None:
-        with _vad_load_lock:
-            if _shared_vad_onnx is None:
-                _shared_vad_onnx = load_silero_vad(onnx=True)
-    return _shared_vad_onnx
 
 
 class SessionVAD:
@@ -32,18 +17,26 @@ class SessionVAD:
         self.threshold = threshold
         self._model = load_silero_vad(onnx=True)
         self._residual = np.zeros(0, dtype=np.float32)
+        self._byte_carry: bytes = b""
 
     def reset(self) -> None:
         self._model.reset_states()
         self._residual = np.zeros(0, dtype=np.float32)
+        self._byte_carry = b""
 
     def process_pcm16(self, pcm16_bytes: bytes) -> list[tuple[float, np.ndarray]]:
         """Process raw int16 16kHz mono bytes; yields (speech_prob, frame_f32) per 32ms frame."""
         if not pcm16_bytes:
             return []
-        if len(pcm16_bytes) % 2 != 0:
-            pcm16_bytes = pcm16_bytes[:-1]
-        arr = np.frombuffer(pcm16_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        data = self._byte_carry + pcm16_bytes
+        if len(data) % 2 != 0:
+            self._byte_carry = data[-1:]
+            data = data[:-1]
+        else:
+            self._byte_carry = b""
+        if not data:
+            return []
+        arr = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
         if len(self._residual):
             arr = np.concatenate([self._residual, arr])
         out: list[tuple[float, np.ndarray]] = []

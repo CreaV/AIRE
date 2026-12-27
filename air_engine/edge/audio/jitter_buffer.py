@@ -8,7 +8,13 @@ class JitterBuffer:
         self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=max_chunks)
 
     async def push(self, chunk: bytes) -> None:
-        await self._queue.put(chunk)
+        if self._queue.full():
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except asyncio.QueueEmpty:
+                pass
+        self._queue.put_nowait(chunk)
 
     async def pop(self) -> bytes:
         return await self._queue.get()

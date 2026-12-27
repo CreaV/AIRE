@@ -17,6 +17,7 @@ class ServerEventType(str, Enum):
     RESPONSE_CREATED = "response.created"
     RESPONSE_AUDIO_DELTA = "response.audio.delta"
     RESPONSE_TEXT_DELTA = "response.text.delta"
+    RESPONSE_DONE = "response.done"
     TOOL_CALL = "response.tool_call"
     TOOL_RESULT = "response.tool_result"
     ERROR = "error"

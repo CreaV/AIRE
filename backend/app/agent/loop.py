@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import re
 import time
@@ -20,6 +21,7 @@ from app.agent.gemini_native import (
     make_ipv4_httpx_client,
     stream_gemini_native,
 )
+from app.db.database import AsyncSessionLocal
 
 # Shared keep-alive HTTP client for local llama-server (:8104) -> zero localhost TCP setup overhead
 _LOCAL_LLM_HTTP_CLIENT: Optional[httpx.AsyncClient] = None
@@ -35,12 +37,22 @@ def _get_local_llm_http_client() -> httpx.AsyncClient:
     return _LOCAL_LLM_HTTP_CLIENT
 
 
+async def close_local_llm_http_client() -> None:
+    """Close shared local llama-server HTTP client cleanly on shutdown."""
+    global _LOCAL_LLM_HTTP_CLIENT
+    if _LOCAL_LLM_HTTP_CLIENT is not None and not _LOCAL_LLM_HTTP_CLIENT.is_closed:
+        await _LOCAL_LLM_HTTP_CLIENT.aclose()
+    _LOCAL_LLM_HTTP_CLIENT = None
+
+
 class _ThinkTagFilter:
     """Streaming safety filter that strips any accidental <think>...</think> block before TTS."""
 
     def __init__(self) -> None:
         self._in_think = False
         self._buf = ""
+        self._think_buf = ""
+        self._emitted_any = False
 
     def push(self, chunk: str) -> str:
         self._buf += chunk
@@ -49,11 +61,15 @@ class _ThinkTagFilter:
             if self._in_think:
                 end = self._buf.find("</think>")
                 if end == -1:
-                    # Keep last 8 chars in case </think> spans chunk boundary
+                    # Keep last 8 chars in _buf in case </think> spans chunk boundary;
+                    # stash stripped think text (bounded) so unclosed <think> is recoverable if nothing else emitted
                     if len(self._buf) > 8:
+                        if len(self._think_buf) < 4096:
+                            self._think_buf += self._buf[:-8]
                         self._buf = self._buf[-8:]
                     break
                 self._buf = self._buf[end + 8 :]
+                self._think_buf = ""
                 self._in_think = False
             else:
                 start = self._buf.find("<think>")
@@ -73,15 +89,28 @@ class _ThinkTagFilter:
                 if start > 0:
                     out.append(self._buf[:start])
                 self._buf = self._buf[start + 7 :]
+                self._think_buf = ""
                 self._in_think = True
-        return "".join(out)
+        emitted = "".join(out)
+        if emitted:
+            self._emitted_any = True
+        return emitted
 
     def flush(self) -> str:
         if self._in_think:
+            fallback = (self._think_buf + self._buf).strip()
             self._buf = ""
+            self._think_buf = ""
+            self._in_think = False
+            if not self._emitted_any and fallback:
+                self._emitted_any = True
+                return fallback
             return ""
         rem = self._buf
         self._buf = ""
+        self._think_buf = ""
+        if rem:
+            self._emitted_any = True
         return rem
 
 from app.db.models import Conversation, Message, Persona, User
@@ -204,15 +233,26 @@ async def run_agent_turn(
     tool_schemas = [rt.to_openai_schema() for rt in catalog.values()] if catalog else []
 
     # 4. Build recent conversation window
-    history_rows = (
-        await db.execute(
-            select(Message)
-            .where(Message.conversation_id == conversation.id, Message.role.in_(["user", "assistant"]))
-            .order_by(Message.created_at.desc())
-            .limit(16)
+    history_rows = list(
+        (
+            await db.execute(
+                select(Message)
+                .where(Message.conversation_id == conversation.id, Message.role.in_(["user", "assistant"]))
+                .order_by(Message.created_at.desc())
+                .limit(16)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     history_rows.reverse()
+    # Deduplicate trailing user message when caller persisted it before run_agent_turn
+    if (
+        history_rows
+        and history_rows[-1].role == "user"
+        and (history_rows[-1].content or "").strip() == (user_text or "").strip()
+    ):
+        history_rows.pop()
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
     for h in history_rows:
@@ -251,11 +291,14 @@ async def run_agent_turn(
         persona=persona,
         llm_cfg=llm_cfg,
         conversation_id=conversation.id,
+        cancel_event=cancel_event,
+        confirm_callback=callbacks.request_confirmation,
     )
 
     full_text_parts: list[str] = []
     tool_events: list[dict[str, Any]] = []
     ttft_ms = 0.0
+    strong_model_failed = False
 
     async def _stream_openai_compat(
         oai_client: AsyncOpenAI,
@@ -267,9 +310,13 @@ async def run_agent_turn(
         local_text = ""
         tc_acc: dict[int, dict[str, str]] = {}
         think_filter = _ThinkTagFilter() if is_local_llama else None
+        sanitized_messages = [
+            {k: v for k, v in m.items() if not k.startswith("_")}
+            for m in messages
+        ]
         kwargs: dict[str, Any] = {
             "model": model_name,
-            "messages": messages,
+            "messages": sanitized_messages,
             "stream": True,
             "temperature": (0.3 if active_tools_list else 0.55) if is_local_llama else (0.35 if active_tools_list else 0.65),
         }
@@ -298,7 +345,13 @@ async def run_agent_turn(
                     await callbacks.on_text_delta(clean_delta)
             if delta.tool_calls:
                 for tc in delta.tool_calls:
-                    idx = tc.index
+                    if tc.index is not None:
+                        idx = int(tc.index)
+                    elif tc.id:
+                        existing_idx = next((k for k, v in tc_acc.items() if v.get("id") == tc.id), None)
+                        idx = existing_idx if existing_idx is not None else len(tc_acc)
+                    else:
+                        idx = max(tc_acc.keys(), default=0)
                     if idx not in tc_acc:
                         tc_acc[idx] = {
                             "id": tc.id or f"call_{uuid.uuid4().hex[:10]}",
@@ -398,6 +451,9 @@ async def run_agent_turn(
                 # Fallback 1: strong_model (e.g. gemini-4-hydrogen HTTP 429) -> fast_model
                 if use_gemini_native and chosen_model != fast_model and not step_text and not cancel_event.is_set():
                     try:
+                        tool_calls_acc.clear()
+                        gemini_raw_parts.clear()
+                        strong_model_failed = True
                         chosen_model = fast_model
                         async for ev in stream_gemini_native(
                             api_key=api_key,
@@ -440,6 +496,8 @@ async def run_agent_turn(
                 # Fallback 2 (in auto mode): seamless failover to local offline Qwen3.5-2B (:8104)!
                 if (not recovered) and (not use_local) and llm_mode == "auto" and not step_text and not cancel_event.is_set():
                     try:
+                        tool_calls_acc.clear()
+                        gemini_raw_parts.clear()
                         use_local = True
                         use_gemini_native = False
                         chosen_model = local_model
@@ -502,7 +560,7 @@ async def run_agent_turn(
                 assistant_msg["_gemini_parts"] = parts_with_text
             messages.append(assistant_msg)
 
-            async def _exec_one(call_obj: dict[str, str]) -> dict[str, Any]:
+            async def _exec_one(call_obj: dict[str, str], *, dedicated_db: bool = False) -> dict[str, Any]:
                 tname = call_obj["name"]
                 cid = call_obj["id"]
                 try:
@@ -538,7 +596,12 @@ async def run_agent_turn(
                         return {"tool_call_id": cid, "name": tname, "content": out_str}
 
                 try:
-                    out_str = await invoke_registered_tool(rt, tool_ctx, args)
+                    if dedicated_db:
+                        async with AsyncSessionLocal() as step_db:
+                            step_ctx = dataclasses.replace(tool_ctx, db=step_db)
+                            out_str = await invoke_registered_tool(rt, step_ctx, args)
+                    else:
+                        out_str = await invoke_registered_tool(rt, tool_ctx, args)
                     status_val = "ok"
                 except Exception as exc:
                     out_str = json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -558,14 +621,14 @@ async def run_agent_turn(
             needs_confirm = any(
                 (catalog.get(c["name"]) and catalog[c["name"]].require_confirm) for c in ordered_calls
             )
-            if needs_confirm:
+            if needs_confirm or len(ordered_calls) <= 1:
                 tool_outputs = []
                 for c in ordered_calls:
                     if cancel_event.is_set():
                         break
-                    tool_outputs.append(await _exec_one(c))
+                    tool_outputs.append(await _exec_one(c, dedicated_db=False))
             else:
-                tool_outputs = await asyncio.gather(*(_exec_one(c) for c in ordered_calls))
+                tool_outputs = await asyncio.gather(*(_exec_one(c, dedicated_db=True) for c in ordered_calls))
 
             for out in tool_outputs:
                 messages.append(
@@ -577,7 +640,7 @@ async def run_agent_turn(
                     }
                 )
 
-            chosen_model = local_model if use_local else strong_model
+            chosen_model = local_model if use_local else (fast_model if strong_model_failed else strong_model)
     finally:
         if openai_http_client is not None:
             await openai_http_client.aclose()

@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import secrets
-import subprocess
+import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.security import (
@@ -19,12 +22,13 @@ from app.auth.security import (
     create_access_token,
     get_admin_user,
     get_current_user,
-    hash_password,
-    verify_password,
+    hash_password_async,
+    verify_password_async,
 )
 from app.db.database import get_db
 from app.db.models import InviteCode, User
 from app.persona.service import seed_default_personas
+from app.security_ssrf import SSRFBlockedError, validate_outbound_url_async
 from app.settings_service import (
     DEFAULT_EMBODIED_CONFIG,
     DEFAULT_GLOBAL_LLM,
@@ -38,6 +42,9 @@ from app.settings_service import (
 )
 
 router = APIRouter(prefix="/api", tags=["auth-and-settings"])
+_REGISTER_LOCK = asyncio.Lock()
+_MAX_AUDIO_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+_FFMPEG_TIMEOUT_SEC = 20.0
 
 
 class RegisterRequest(BaseModel):
@@ -83,7 +90,7 @@ class SpeakerModeUpdate(BaseModel):
 
 
 class AdminCreateUserRequest(BaseModel):
-    username: str = Field(min_length=2, max_length=48)
+    username: str = Field(min_length=2, max_length=48, pattern=r"^[a-zA-Z0-9_\-\u4e00-\u9fff]+$")
     password: str = Field(min_length=6, max_length=128)
     display_name: str = ""
     role: str = "user"
@@ -112,15 +119,66 @@ def _serialize_user(user: User) -> dict[str, Any]:
     }
 
 
-def _set_auth_cookie(response: Response, token: str) -> None:
+def _set_auth_cookie(response: Response, token: str, request: Optional[Request] = None) -> None:
+    is_https = False
+    if request is not None:
+        is_https = (
+            request.url.scheme == "https"
+            or (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower() == "https"
+        )
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
         httponly=True,
+        secure=is_https,
         samesite="lax",
         max_age=60 * 60 * 24 * 14,
         path="/",
     )
+
+
+def _is_forbidden_non_admin_credential(val: str) -> bool:
+    cred = (val or "").strip()
+    if not cred or cred == "__CLEAR__":
+        return False
+    if cred.upper() == "ADC":
+        return True
+    if cred.startswith("{"):
+        return False
+    low = cred.lower()
+    if low.endswith(".json") or "/" in cred or "\\" in cred:
+        return True
+    try:
+        if os.path.exists(cred):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+async def _read_upload_to_tempfile(file: UploadFile, max_bytes: int) -> tuple[Path, int]:
+    """Stream UploadFile to a temporary file with strict size cap to prevent OOM."""
+    suffix = Path(file.filename or "audio.bin").suffix[:12] or ".bin"
+    fd, tmp_name = tempfile.mkstemp(prefix="aire_up_", suffix=suffix)
+    tmp_path = Path(tmp_name)
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as out_f:
+            while True:
+                chunk = await file.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"上传文件超过大小限制 ({max_bytes // (1024 * 1024)} MB)",
+                    )
+                out_f.write(chunk)
+        return tmp_path, total
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 @router.get("/auth/bootstrap")
@@ -134,64 +192,85 @@ async def auth_bootstrap(db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/auth/register")
-async def register(req: RegisterRequest, response: Response, db: AsyncSession = Depends(get_db)):
-    user_count = (await db.execute(select(func.count()).select_from(User))).scalar_one()
-    is_first = user_count == 0
-    reg_mode = await get_system_setting(db, "registration_mode", "open")
+async def register(
+    req: RegisterRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    async with _REGISTER_LOCK:
+        user_count = (await db.execute(select(func.count()).select_from(User))).scalar_one()
+        is_first = user_count == 0
+        reg_mode = await get_system_setting(db, "registration_mode", "open")
 
-    invite_row: Optional[InviteCode] = None
-    if not is_first:
-        if reg_mode == "admin_only":
-            raise HTTPException(status_code=403, detail="当前仅允许管理员创建账号")
-        if reg_mode == "invite":
-            if not req.invite_code.strip():
-                raise HTTPException(status_code=400, detail="当前需要邀请码才能注册")
-            res = await db.execute(
-                select(InviteCode).where(
-                    InviteCode.code == req.invite_code.strip(),
-                    InviteCode.used_by.is_(None),
+        invite_code_clean = req.invite_code.strip()
+        need_invite = False
+        if not is_first:
+            if reg_mode == "admin_only":
+                raise HTTPException(status_code=403, detail="当前仅允许管理员创建账号")
+            if reg_mode == "invite":
+                if not invite_code_clean:
+                    raise HTTPException(status_code=400, detail="当前需要邀请码才能注册")
+                res = await db.execute(
+                    select(InviteCode.code).where(
+                        InviteCode.code == invite_code_clean,
+                        InviteCode.used_by.is_(None),
+                    )
                 )
+                if not res.scalar_one_or_none():
+                    raise HTTPException(status_code=400, detail="邀请码无效或已被使用")
+                need_invite = True
+
+        existing = (
+            await db.execute(select(User).where(User.username == req.username.strip()))
+        ).scalar_one_or_none()
+        if existing:
+            raise HTTPException(status_code=409, detail="用户名已存在")
+
+        pw_hash = await hash_password_async(req.password)
+        user = User(
+            username=req.username.strip(),
+            display_name=(req.display_name or req.username).strip(),
+            password_hash=pw_hash,
+            role="admin" if is_first else "user",
+        )
+        db.add(user)
+        await db.flush()
+
+        if need_invite:
+            claim = await db.execute(
+                update(InviteCode)
+                .where(InviteCode.code == invite_code_clean, InviteCode.used_by.is_(None))
+                .values(used_by=user.id, used_at=datetime.now(timezone.utc))
             )
-            invite_row = res.scalar_one_or_none()
-            if not invite_row:
+            if claim.rowcount != 1:
+                await db.rollback()
                 raise HTTPException(status_code=400, detail="邀请码无效或已被使用")
 
-    existing = (
-        await db.execute(select(User).where(User.username == req.username.strip()))
-    ).scalar_one_or_none()
-    if existing:
-        raise HTTPException(status_code=409, detail="用户名已存在")
-
-    user = User(
-        username=req.username.strip(),
-        display_name=(req.display_name or req.username).strip(),
-        password_hash=hash_password(req.password),
-        role="admin" if is_first else "user",
-    )
-    db.add(user)
-    await db.flush()
-    if invite_row:
-        invite_row.used_by = user.id
-        invite_row.used_at = datetime.now(timezone.utc)
-    await seed_default_personas(db, user.id)
-    await db.commit()
-    await db.refresh(user)
+        await seed_default_personas(db, user.id)
+        await db.commit()
+        await db.refresh(user)
 
     token = create_access_token(user)
-    _set_auth_cookie(response, token)
+    _set_auth_cookie(response, token, request)
     return {"user": _serialize_user(user), "token": token}
 
 
 @router.post("/auth/login")
-async def login(req: LoginRequest, response: Response, db: AsyncSession = Depends(get_db)):
+async def login(
+    req: LoginRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
     res = await db.execute(select(User).where(User.username == req.username.strip()))
     user = res.scalar_one_or_none()
-    if not user or not verify_password(req.password, user.password_hash):
+    if not user or not await verify_password_async(req.password, user.password_hash):
         raise HTTPException(status_code=401, detail="用户名或密码错误")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="账号已被停用")
     token = create_access_token(user)
-    _set_auth_cookie(response, token)
+    _set_auth_cookie(response, token, request)
     return {"user": _serialize_user(user), "token": token}
 
 
@@ -212,6 +291,25 @@ async def update_user_llm(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    is_admin = user.role == "admin"
+    if req.llm_mode and req.llm_mode not in ("cloud", "auto", "local", "__CLEAR__"):
+        raise HTTPException(status_code=400, detail="无效的 llm_mode 取值")
+
+    if not is_admin:
+        for cred_field in (req.api_key, req.embedding_api_key):
+            if _is_forbidden_non_admin_credential(cred_field):
+                raise HTTPException(
+                    status_code=400,
+                    detail="普通用户不允许使用 ADC 或服务器本地凭证文件路径作为 API Key",
+                )
+
+    for url_val in (req.base_url, req.embedding_base_url):
+        if url_val and url_val != "__CLEAR__":
+            try:
+                await validate_outbound_url_async(url_val.strip(), allow_private=is_admin)
+            except SSRFBlockedError as exc:
+                raise HTTPException(status_code=400, detail=f"URL 安全校验未通过: {exc}") from exc
+
     existing = {}
     try:
         existing = json.loads(user.llm_config_json or "{}")
@@ -267,7 +365,9 @@ async def update_admin_settings(
     _admin: User = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if req.registration_mode in ("open", "invite", "admin_only"):
+    if req.registration_mode is not None:
+        if req.registration_mode not in ("open", "invite", "admin_only"):
+            raise HTTPException(status_code=400, detail="无效的 registration_mode，仅支持 open / invite / admin_only")
         await set_system_setting(db, "registration_mode", req.registration_mode)
     if req.global_llm is not None:
         existing = await get_system_setting(db, "global_llm", DEFAULT_GLOBAL_LLM)
@@ -333,24 +433,50 @@ async def enroll_speaker_voiceprint(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    raw = await file.read()
-    if len(raw) < 1000:
-        raise HTTPException(status_code=400, detail="音频过短，请录制或上传 3-8 秒清晰人声")
-    proc = subprocess.run(
-        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-t", "10", "-ac", "1", "-ar", "16000", "-f", "wav", "-c:a", "pcm_s16le", "pipe:1"],
-        input=raw,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0 or len(proc.stdout) < 1000:
-        raise HTTPException(status_code=400, detail=f"音频转码失败: {proc.stderr.decode(errors='ignore')[:180]}")
+    tmp_in, size_bytes = await _read_upload_to_tempfile(file, _MAX_AUDIO_UPLOAD_BYTES)
+    try:
+        if size_bytes < 1000:
+            raise HTTPException(status_code=400, detail="音频过短，请录制或上传 3-8 秒清晰人声")
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(tmp_in),
+            "-t",
+            "10",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "wav",
+            "-c:a",
+            "pcm_s16le",
+            "pipe:1",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=_FFMPEG_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            raise HTTPException(status_code=400, detail="音频转码超时，请上传较短的清晰人声")
+        if proc.returncode != 0 or len(stdout_bytes) < 1000:
+            raise HTTPException(status_code=400, detail=f"音频转码失败: {stderr_bytes.decode(errors='ignore')[:180]}")
+    finally:
+        tmp_in.unlink(missing_ok=True)
+
     endpoints = await resolve_model_endpoints(db)
     url = endpoints.get("jev_url", "http://127.0.0.1:8103").rstrip("/") + "/v1/speaker/enroll"
     async with httpx.AsyncClient(timeout=15.0) as client:
         r = await client.post(
             url,
             params={"user_id": user.id, "sample_rate": 16000},
-            content=proc.stdout,
+            content=stdout_bytes,
             headers={"Content-Type": "application/octet-stream"},
         )
         if r.status_code != 200:
@@ -373,7 +499,7 @@ async def delete_speaker_voiceprint(
 @router.put("/speaker/mode")
 async def update_speaker_mode(
     req: SpeakerModeUpdate,
-    _user: User = Depends(get_current_user),
+    _admin: User = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     emb = await get_system_setting(db, "embodied_config", DEFAULT_EMBODIED_CONFIG)
@@ -417,10 +543,11 @@ async def admin_create_user(
     ).scalar_one_or_none()
     if existing:
         raise HTTPException(status_code=409, detail="用户名已存在")
+    pw_hash = await hash_password_async(req.password)
     user = User(
         username=req.username.strip(),
         display_name=(req.display_name or req.username).strip(),
-        password_hash=hash_password(req.password),
+        password_hash=pw_hash,
         role="admin" if req.role == "admin" else "user",
     )
     db.add(user)
@@ -560,20 +687,30 @@ async def test_admin_llm(
         raise HTTPException(status_code=502, detail=str(exc)[:320]) from exc
 
 
-def _read_pid_vram_mb(pid_file_name: str) -> float:
-    import subprocess
+async def _read_pid_vram_mb(pid_file_name: str) -> float:
     from app.config import settings
 
     pid_path = settings.data_root / "pids" / pid_file_name
     if not pid_path.exists():
         return 0.0
     try:
-        pid = pid_path.read_text(encoding="utf-8").strip()
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
-            text=True,
-            timeout=2.0,
+        pid = (await asyncio.to_thread(pid_path.read_text, encoding="utf-8")).strip()
+        proc = await asyncio.create_subprocess_exec(
+            "nvidia-smi",
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
+        try:
+            stdout_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return 0.0
+        if proc.returncode != 0:
+            return 0.0
+        out = stdout_bytes.decode("utf-8", errors="ignore")
         for line in out.strip().splitlines():
             parts = [x.strip() for x in line.split(",")]
             if len(parts) == 2 and parts[0] == pid:
@@ -585,17 +722,23 @@ def _read_pid_vram_mb(pid_file_name: str) -> float:
 
 @router.get("/system/models-health")
 async def models_health(
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     endpoints = await resolve_model_endpoints(db)
-    results = {}
+    results: dict[str, Any] = {}
     async with httpx.AsyncClient(timeout=3.0) as client:
         for name, key in (("asr", "asr_url"), ("tts", "tts_url"), ("jev", "jev_url")):
             url = endpoints[key].rstrip("/") + "/health"
             try:
                 r = await client.get(url)
-                results[name] = r.json() if r.status_code == 200 else {"status": f"http_{r.status_code}"}
+                if r.status_code == 200:
+                    payload = r.json()
+                    if name == "tts" and isinstance(payload, dict) and user.role != "admin":
+                        payload = {k: v for k, v in payload.items() if k != "cached_voices"}
+                    results[name] = payload
+                else:
+                    results[name] = {"status": f"http_{r.status_code}"}
             except Exception as exc:
                 results[name] = {"status": "offline", "error": str(exc)[:120]}
 
@@ -613,7 +756,7 @@ async def models_health(
                             model_id = mdata[0].get("id") or model_id
                 except Exception:
                     pass
-                vram = _read_pid_vram_mb("llm.pid")
+                vram = await _read_pid_vram_mb("llm.pid")
                 results["local_llm"] = {
                     "status": "ok",
                     "model": model_id,

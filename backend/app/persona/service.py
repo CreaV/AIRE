@@ -147,14 +147,14 @@ async def seed_default_personas(db: AsyncSession, user_id: str) -> None:
         db.add(p)
 
 
-def serialize_persona(p: Persona) -> dict[str, Any]:
+def serialize_persona(p: Persona, *, include_internal: bool = True) -> dict[str, Any]:
     def _j(raw: str, fallback: Any) -> Any:
         try:
             return json.loads(raw)
         except Exception:
             return fallback
 
-    return {
+    data: dict[str, Any] = {
         "id": p.id,
         "name": p.name,
         "avatar": p.avatar,
@@ -164,7 +164,6 @@ def serialize_persona(p: Persona) -> dict[str, Any]:
         "system_prompt": p.system_prompt,
         "traits": _j(p.traits_json, {}),
         "voice_id": p.voice_id,
-        "voice_ref_audio_path": p.voice_ref_audio_path,
         "has_custom_voice": bool(p.voice_ref_audio_path),
         "voice_ref_text": p.voice_ref_text,
         "voice_language": p.voice_language,
@@ -182,6 +181,9 @@ def serialize_persona(p: Persona) -> dict[str, Any]:
         "created_at": p.created_at.isoformat() if p.created_at else None,
         "updated_at": p.updated_at.isoformat() if p.updated_at else None,
     }
+    if include_internal:
+        data["voice_ref_audio_path"] = p.voice_ref_audio_path
+    return data
 
 
 def compile_persona_system_prompt(persona_dict: dict[str, Any], is_voice_mode: bool = True) -> str:

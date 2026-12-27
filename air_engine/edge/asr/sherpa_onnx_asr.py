@@ -71,10 +71,13 @@ class SherpaOnnxAsr:
         )
 
     def _transcribe(self, pcm_audio: bytes) -> str:
+        usable = len(pcm_audio) & ~1
+        if usable == 0:
+            return ""
         import numpy as np
 
         recognizer = self._get_recognizer()
-        samples = np.frombuffer(pcm_audio, dtype=np.int16).astype(np.float32) / 32768.0
+        samples = np.frombuffer(pcm_audio[:usable], dtype=np.int16).astype(np.float32) / 32768.0
         stream = recognizer.create_stream()
         stream.accept_waveform(self.sample_rate, samples)
         recognizer.decode_stream(stream)

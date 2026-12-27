@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,11 +16,13 @@ from app.auth.security import get_current_user
 from app.config import settings
 from app.db.database import AsyncSessionLocal, get_db
 from app.db.models import KBChunk, KBDocument, KnowledgeBase, User
-from app.kb.engine import delete_document_index, delete_kb_index, hybrid_search_kb, index_document_chunks
+from app.kb.engine import delete_document_index, delete_kb_index, hybrid_search_kb, index_document_chunks, refresh_kb_stats
 from app.kb.parser import chunk_text, extract_text_from_file, extract_text_from_url
+from app.security_ssrf import SSRFBlockedError, validate_outbound_url_async
 from app.settings_service import resolve_user_llm_config
 
 router = APIRouter(prefix="/api/kbs", tags=["knowledge-base"])
+_MAX_KB_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 
 
 class KBCreate(BaseModel):
@@ -49,17 +51,21 @@ async def _ingest_file_bg(user_id: str, kb_id: str, doc_id: str, file_path: Path
             chunks = chunk_text(text_val)
             llm_cfg = await resolve_user_llm_config(db, user)
             await index_document_chunks(db, user_id, kb_id, doc, chunks, llm_cfg)
-            doc.char_count = len(text_val)
-            doc.chunk_count = len(chunks)
-            doc.status = "ready"
+            doc_fresh = (await db.execute(select(KBDocument).where(KBDocument.id == doc_id))).scalar_one_or_none()
+            if not doc_fresh:
+                return
+            doc_fresh.char_count = len(text_val)
+            doc_fresh.chunk_count = len(chunks)
+            doc_fresh.status = "ready"
             await db.commit()
-            from app.kb.engine import refresh_kb_stats
-
             await refresh_kb_stats(db, kb_id)
         except Exception as exc:
-            doc.status = "error"
-            doc.error_msg = str(exc)[:500]
-            await db.commit()
+            await db.rollback()
+            doc_err = (await db.execute(select(KBDocument).where(KBDocument.id == doc_id))).scalar_one_or_none()
+            if doc_err:
+                doc_err.status = "error"
+                doc_err.error_msg = str(exc)[:500]
+                await db.commit()
 
 
 async def _ingest_url_bg(user_id: str, kb_id: str, doc_id: str, url: str) -> None:
@@ -74,17 +80,22 @@ async def _ingest_url_bg(user_id: str, kb_id: str, doc_id: str, url: str) -> Non
             llm_cfg = await resolve_user_llm_config(db, user)
             doc.filename = title or url
             await index_document_chunks(db, user_id, kb_id, doc, chunks, llm_cfg)
-            doc.char_count = len(text_val)
-            doc.chunk_count = len(chunks)
-            doc.status = "ready"
+            doc_fresh = (await db.execute(select(KBDocument).where(KBDocument.id == doc_id))).scalar_one_or_none()
+            if not doc_fresh:
+                return
+            doc_fresh.filename = title or url
+            doc_fresh.char_count = len(text_val)
+            doc_fresh.chunk_count = len(chunks)
+            doc_fresh.status = "ready"
             await db.commit()
-            from app.kb.engine import refresh_kb_stats
-
             await refresh_kb_stats(db, kb_id)
         except Exception as exc:
-            doc.status = "error"
-            doc.error_msg = str(exc)[:500]
-            await db.commit()
+            await db.rollback()
+            doc_err = (await db.execute(select(KBDocument).where(KBDocument.id == doc_id))).scalar_one_or_none()
+            if doc_err:
+                doc_err.status = "error"
+                doc_err.error_msg = str(exc)[:500]
+                await db.commit()
 
 
 @router.get("")
@@ -199,14 +210,30 @@ async def upload_document(
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
 
-    raw = await file.read()
-    if not raw:
-        raise HTTPException(status_code=400, detail="上传文件为空")
     filename = file.filename or "untitled.txt"
     save_dir = settings.uploads_dir / user.id / kb_id
     save_dir.mkdir(parents=True, exist_ok=True)
     save_path = save_dir / f"{uuid.uuid4().hex}_{Path(filename).name}"
-    save_path.write_bytes(raw)
+
+    total = 0
+    try:
+        with open(save_path, "wb") as out_f:
+            while True:
+                chunk = await file.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_KB_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"文档超过大小限制 ({_MAX_KB_UPLOAD_BYTES // (1024 * 1024)} MB)",
+                    )
+                out_f.write(chunk)
+        if total == 0:
+            raise HTTPException(status_code=400, detail="上传文件为空")
+    except Exception:
+        save_path.unlink(missing_ok=True)
+        raise
 
     doc = KBDocument(
         kb_id=kb_id,
@@ -237,18 +264,23 @@ async def import_url(
     ).scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
+    try:
+        safe_url = await validate_outbound_url_async(req.url.strip(), allow_private=False)
+    except SSRFBlockedError as exc:
+        raise HTTPException(status_code=400, detail=f"URL 安全校验未通过: {exc}") from exc
+
     doc = KBDocument(
         kb_id=kb_id,
         user_id=user.id,
-        filename=req.url,
+        filename=safe_url,
         source_type="url",
-        source_uri=req.url,
+        source_uri=safe_url,
         status="processing",
     )
     db.add(doc)
     await db.commit()
     await db.refresh(doc)
-    background_tasks.add_task(_ingest_url_bg, user.id, kb_id, doc.id, req.url)
+    background_tasks.add_task(_ingest_url_bg, user.id, kb_id, doc.id, safe_url)
     return {"document": {"id": doc.id, "filename": doc.filename, "status": doc.status}}
 
 
@@ -278,7 +310,7 @@ async def delete_document(
 async def list_doc_chunks(
     kb_id: str,
     doc_id: str,
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=200),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):

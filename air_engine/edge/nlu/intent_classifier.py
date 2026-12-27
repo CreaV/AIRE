@@ -8,6 +8,7 @@ from air_engine.common.intents import IntentResult, IntentRoute
 # the second device). Both must be reasoned about by the cloud LLM instead.
 _NEGATION_MARKERS = ("不要", "不用", "别", "先不", "取消", "不准", "别再")
 _COMPOUND_MARKERS = ("和", "还有", "然后", "以及", "顺便", "并且", "再把")
+_QUESTION_MARKERS = ("吗", "没", "是不是", "是否", "状态", "?", "？", "还是")
 
 
 class FastIntentClassifier:
@@ -42,8 +43,10 @@ class FastIntentClassifier:
         )
 
     def _needs_cloud_reasoning(self, text: str) -> bool:
-        return any(marker in text for marker in _NEGATION_MARKERS) or any(
-            marker in text for marker in _COMPOUND_MARKERS
+        return (
+            any(marker in text for marker in _NEGATION_MARKERS)
+            or any(marker in text for marker in _COMPOUND_MARKERS)
+            or any(marker in text for marker in _QUESTION_MARKERS)
         )
 
     def _classify_light(self, text: str) -> IntentResult | None:

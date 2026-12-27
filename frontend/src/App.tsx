@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Brain,
@@ -33,6 +33,7 @@ export const App: React.FC = () => {
   const [convMessages, setConvMessages] = useState<ChatBubble[]>([]);
   const [kbs, setKbs] = useState<KBItem[]>([]);
   const [tools, setTools] = useState<ToolItem[]>([]);
+  const openReqRef = useRef(0);
 
   const loadWorkspaceData = useCallback(async () => {
     const [pRes, cRes, kRes, tRes] = await Promise.all([
@@ -45,7 +46,9 @@ export const App: React.FC = () => {
     setConversations(cRes.conversations);
     setKbs(kRes.kbs);
     setTools(tRes.tools);
-    setActivePersonaId((prev) => prev || pRes.personas[0]?.id || "");
+    setActivePersonaId((prev) =>
+      pRes.personas.some((p) => p.id === prev) ? prev : pRes.personas[0]?.id || ""
+    );
   }, []);
 
   useEffect(() => {
@@ -64,41 +67,67 @@ export const App: React.FC = () => {
   }, [user, loadWorkspaceData]);
 
   const openConversation = async (convId: string) => {
-    setActiveConvId(convId);
+    const reqId = ++openReqRef.current;
     setTab("voice");
-    const res = await apiFetch<{ conversation: ConversationItem; messages: any[] }>(
-      `/api/conversations/${convId}/messages`
-    );
-    if (res.conversation.persona_id) {
-      setActivePersonaId(res.conversation.persona_id);
+    try {
+      const res = await apiFetch<{ conversation: ConversationItem; messages: any[] }>(
+        `/api/conversations/${convId}/messages`
+      );
+      if (reqId !== openReqRef.current) return;
+      if (res.conversation?.persona_id) {
+        setActivePersonaId(res.conversation.persona_id);
+      }
+      setActiveConvId(convId);
+      setConvMessages(
+        res.messages.map((m) => ({
+          id: m.id,
+          role: m.role === "user" ? "user" : "assistant",
+          content: m.content,
+          route: m.metadata?.route,
+          model: m.metadata?.model,
+          tools: m.metadata?.tool_events,
+          cancelled: m.metadata?.cancelled,
+        }))
+      );
+    } catch {
+      // ignore failed conversation load so current view stays intact
     }
-    setConvMessages(
-      res.messages.map((m) => ({
-        id: m.id,
-        role: m.role === "user" ? "user" : "assistant",
-        content: m.content,
-        route: m.metadata?.route,
-        model: m.metadata?.model,
-        tools: m.metadata?.tool_events,
-        cancelled: m.metadata?.cancelled,
-      }))
-    );
   };
 
   const newConversation = async () => {
-    const res = await apiFetch<{ conversation: ConversationItem }>("/api/conversations", {
-      method: "POST",
-      body: JSON.stringify({ persona_id: activePersonaId || null, title: "新全双工对话" }),
-    });
-    setConversations((prev) => [res.conversation, ...prev]);
-    setActiveConvId(res.conversation.id);
-    setConvMessages([]);
-    setTab("voice");
+    const reqId = ++openReqRef.current;
+    try {
+      const res = await apiFetch<{ conversation: ConversationItem }>("/api/conversations", {
+        method: "POST",
+        body: JSON.stringify({ persona_id: activePersonaId || null, title: "新全双工对话" }),
+      });
+      if (reqId !== openReqRef.current) return;
+      setConversations((prev) => [res.conversation, ...prev]);
+      setActiveConvId(res.conversation.id);
+      setConvMessages([]);
+      setTab("voice");
+    } catch {
+      // ignore
+    }
   };
 
   const logout = async () => {
-    await apiFetch("/api/auth/logout", { method: "POST" });
-    setUser(null);
+    try {
+      await apiFetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // always clear local session state even if network call fails
+    } finally {
+      openReqRef.current++;
+      setUser(null);
+      setPersonas([]);
+      setActivePersonaId("");
+      setConversations([]);
+      setActiveConvId(null);
+      setConvMessages([]);
+      setKbs([]);
+      setTools([]);
+      setTab("voice");
+    }
   };
 
   if (checkingAuth) {
@@ -185,11 +214,16 @@ export const App: React.FC = () => {
                 <button
                   onClick={async (e) => {
                     e.stopPropagation();
-                    await apiFetch(`/api/conversations/${c.id}`, { method: "DELETE" });
-                    setConversations((prev) => prev.filter((x) => x.id !== c.id));
-                    if (activeConvId === c.id) {
-                      setActiveConvId(null);
-                      setConvMessages([]);
+                    try {
+                      await apiFetch(`/api/conversations/${c.id}`, { method: "DELETE" });
+                      setConversations((prev) => prev.filter((x) => x.id !== c.id));
+                      if (activeConvId === c.id) {
+                        openReqRef.current++;
+                        setActiveConvId(null);
+                        setConvMessages([]);
+                      }
+                    } catch {
+                      // ignore
                     }
                   }}
                   className="opacity-0 group-hover:opacity-100 p-0.5 text-slate-500 hover:text-rose-400"
@@ -219,7 +253,7 @@ export const App: React.FC = () => {
 
       {/* Main Content Area */}
       <main className="flex-1 min-w-0 h-full overflow-hidden">
-        {tab === "voice" && (
+        <div className={tab === "voice" ? "h-full" : "hidden"}>
           <VoiceStage
             personas={personas}
             activePersona={activePersona}
@@ -233,7 +267,7 @@ export const App: React.FC = () => {
                 .catch(() => {});
             }}
           />
-        )}
+        </div>
         {tab === "personas" && (
           <PersonaStudio personas={personas} kbs={kbs} tools={tools} onChanged={loadWorkspaceData} />
         )}

@@ -8,10 +8,11 @@ import inspect
 import json
 import re
 import socket
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional, get_type_hints
+from typing import Any, Awaitable, Callable, Optional, get_type_hints
 
 import httpx
 from bs4 import BeautifulSoup
@@ -23,6 +24,7 @@ from app.config import settings
 from app.db.models import CustomHTTPTool, MCPServerConfig, Persona, SkillPipeline, ToolPolicy, User
 from app.kb.engine import hybrid_search_kb
 from app.memory.service import recall_memories_for_turn
+from app.security_ssrf import SSRFBlockedError, fetch_url_safe
 from app.tools.mcp_client import call_mcp_tool, list_mcp_tools
 
 
@@ -33,6 +35,9 @@ class ToolContext:
     persona: Optional[Persona]
     llm_cfg: dict[str, Any]
     conversation_id: str = ""
+    cancel_event: Optional[asyncio.Event] = None
+    active_pipeline_ids: frozenset[str] = frozenset()
+    confirm_callback: Optional[Callable[[str, str, dict[str, Any]], Awaitable[bool]]] = None
 
 
 @dataclass
@@ -60,6 +65,11 @@ class RegisteredTool:
 _BUILTIN_TOOLS: dict[str, RegisteredTool] = {}
 _PLUGIN_TOOLS: dict[str, RegisteredTool] = {}
 _MCP_TOOL_CACHE: dict[str, list[dict[str, Any]]] = {}  # server_id -> raw tool schemas
+_DDG_DNS_LOCK = threading.Lock()
+
+
+def evict_mcp_server_cache(server_id: str) -> None:
+    _MCP_TOOL_CACHE.pop(server_id, None)
 
 
 def _py_type_to_json(tp: Any) -> dict[str, Any]:
@@ -352,27 +362,28 @@ async def _builtin_web_search(ctx: ToolContext, query: str, max_results: int = 5
     def _ddg_sync() -> list[dict[str, Any]]:
         from ddgs import DDGS
 
-        orig_gai = socket.getaddrinfo
-        try:
-            socket.getaddrinfo = lambda h, p, f=0, t=0, pr=0, fl=0: orig_gai(h, p, socket.AF_INET, t, pr, fl)
-            for backend in ("yahoo", "google", "duckduckgo"):
-                try:
-                    with DDGS(timeout=5) as ddgs:
-                        rows = list(ddgs.text(query, max_results=max_results, backend=backend))
-                    if rows:
-                        return [
-                            {
-                                "title": r.get("title", ""),
-                                "url": r.get("href", ""),
-                                "snippet": (r.get("body", "") or "")[:400],
-                                "engine": backend,
-                            }
-                            for r in rows
-                        ]
-                except Exception:
-                    continue
-        finally:
-            socket.getaddrinfo = orig_gai
+        with _DDG_DNS_LOCK:
+            orig_gai = socket.getaddrinfo
+            try:
+                socket.getaddrinfo = lambda h, p, f=0, t=0, pr=0, fl=0: orig_gai(h, p, socket.AF_INET, t, pr, fl)
+                for backend in ("yahoo", "google", "duckduckgo"):
+                    try:
+                        with DDGS(timeout=5) as ddgs:
+                            rows = list(ddgs.text(query, max_results=max_results, backend=backend))
+                        if rows:
+                            return [
+                                {
+                                    "title": r.get("title", ""),
+                                    "url": r.get("href", ""),
+                                    "snippet": (r.get("body", "") or "")[:400],
+                                    "engine": backend,
+                                }
+                                for r in rows
+                            ]
+                    except Exception:
+                        continue
+            finally:
+                socket.getaddrinfo = orig_gai
         return []
 
     try:
@@ -427,15 +438,24 @@ async def _builtin_fetch_webpage(ctx: ToolContext, url: str, max_chars: int = 30
     """Fetch and extract readable plain text from a public HTTP/HTTPS webpage."""
     if not url.startswith(("http://", "https://")):
         return json.dumps({"error": "仅支持 http:// 或 https:// 链接"}, ensure_ascii=False)
-    async with make_ipv4_httpx_client(timeout=18.0) as client:
-        r = await client.get(url, headers={"User-Agent": "AIRE-Agent/2.0"}, follow_redirects=True)
-        r.raise_for_status()
-        soup = BeautifulSoup(r.text, "lxml")
-        for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
-            tag.decompose()
-        title = (soup.title.string or "").strip() if soup.title and soup.title.string else url
-        text_val = "\n".join(ln.strip() for ln in soup.get_text("\n").splitlines() if ln.strip())
-    return json.dumps({"title": title, "url": url, "content": text_val[: int(max_chars)]}, ensure_ascii=False)
+    try:
+        async with make_ipv4_httpx_client(timeout=18.0) as client:
+            r = await fetch_url_safe(
+                client,
+                "GET",
+                url,
+                allow_private=False,
+                headers={"User-Agent": "AIRE-Agent/2.0"},
+            )
+            r.raise_for_status()
+            soup = BeautifulSoup(r.text, "lxml")
+            for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
+                tag.decompose()
+            title = (soup.title.string or "").strip() if soup.title and soup.title.string else url
+            text_val = "\n".join(ln.strip() for ln in soup.get_text("\n").splitlines() if ln.strip())
+        return json.dumps({"title": title, "url": url, "content": text_val[: int(max_chars)]}, ensure_ascii=False)
+    except SSRFBlockedError as exc:
+        return json.dumps({"error": f"安全策略阻止访问该链接: {exc}"}, ensure_ascii=False)
 
 
 async def _builtin_search_kb(ctx: ToolContext, query: str, top_k: int = 5) -> str:
@@ -596,27 +616,57 @@ def _make_http_tool_handler(row: CustomHTTPTool):
 
         final_url = _render(url)
         method = (row.method or "POST").upper()
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            if method in ("GET", "DELETE"):
-                r = await client.request(method, final_url, headers=headers, params=kwargs)
-            else:
-                body = _render(template) if template else kwargs
-                r = await client.request(method, final_url, headers=headers, json=body)
-            return r.text[:4000]
+        allow_private = bool(row.is_global) or (getattr(ctx.user, "role", "user") == "admin")
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                if method in ("GET", "DELETE"):
+                    r = await fetch_url_safe(
+                        client,
+                        method,
+                        final_url,
+                        allow_private=allow_private,
+                        headers=headers,
+                        params=kwargs,
+                    )
+                else:
+                    body = _render(template) if template else kwargs
+                    r = await fetch_url_safe(
+                        client,
+                        method,
+                        final_url,
+                        allow_private=allow_private,
+                        headers=headers,
+                        json=body,
+                    )
+                return r.text[:4000]
+        except SSRFBlockedError as exc:
+            return json.dumps({"error": f"安全策略阻止访问该地址: {exc}"}, ensure_ascii=False)
 
     return _call
 
 
 def _make_mcp_tool_handler(server: MCPServerConfig, raw_name: str):
     async def _call(ctx: ToolContext, **kwargs: Any) -> str:
-        return await call_mcp_tool(server, raw_name, kwargs)
+        allow_private = bool(server.is_global) or (getattr(ctx.user, "role", "user") == "admin")
+        return await call_mcp_tool(server, raw_name, kwargs, allow_private=allow_private)
 
     return _call
 
 
-async def refresh_mcp_server_cache(db: AsyncSession, server: MCPServerConfig) -> list[dict[str, Any]]:
+async def refresh_mcp_server_cache(
+    db: AsyncSession,
+    server: MCPServerConfig,
+    allow_private: Optional[bool] = None,
+) -> list[dict[str, Any]]:
     try:
-        tools = await list_mcp_tools(server)
+        if allow_private is None:
+            allow_private = bool(server.is_global)
+            if not allow_private and server.owner_user_id:
+                owner_role = (
+                    await db.execute(select(User.role).where(User.id == server.owner_user_id))
+                ).scalar_one_or_none()
+                allow_private = owner_role == "admin"
+        tools = await list_mcp_tools(server, allow_private=allow_private)
         _MCP_TOOL_CACHE[server.id] = tools
         server.last_status = f"connected ({len(tools)} tools)"
         server.last_error = ""
@@ -637,14 +687,35 @@ async def get_available_tools_for_user(
 ) -> dict[str, RegisteredTool]:
     """Assemble the strict whitelisted tool catalog for this user (and optional persona filter)."""
     catalog: dict[str, RegisteredTool] = {}
+    is_admin = getattr(user, "role", "user") == "admin"
 
-    # 1. Built-ins + Admin hot-loaded Python plugins
+    # 1. Built-ins + Admin hot-loaded Python plugins (embodied hardware tools restricted to admins)
     for name, rt in _BUILTIN_TOOLS.items():
-        catalog[name] = RegisteredTool(**rt.__dict__)
+        if rt.source == "embodied" and not is_admin:
+            continue
+        catalog[name] = RegisteredTool(
+            name=rt.name,
+            description=rt.description,
+            parameters=rt.parameters,
+            handler=rt.handler,
+            source=rt.source,
+            require_confirm=rt.require_confirm,
+            is_global=rt.is_global,
+            metadata=dict(rt.metadata),
+        )
     for name, rt in _PLUGIN_TOOLS.items():
-        catalog[name] = RegisteredTool(**rt.__dict__)
+        catalog[name] = RegisteredTool(
+            name=rt.name,
+            description=rt.description,
+            parameters=rt.parameters,
+            handler=rt.handler,
+            source=rt.source,
+            require_confirm=rt.require_confirm,
+            is_global=rt.is_global,
+            metadata=dict(rt.metadata),
+        )
 
-    # 2. Declarative HTTP tools (global + user-owned)
+    # 2. Declarative HTTP tools (global + user-owned); never allow shadowing built-in/plugin tools
     http_rows = (
         await db.execute(
             select(CustomHTTPTool).where(
@@ -654,10 +725,13 @@ async def get_available_tools_for_user(
         )
     ).scalars().all()
     for row in http_rows:
+        if row.name in _BUILTIN_TOOLS or row.name in _PLUGIN_TOOLS:
+            continue
         try:
             schema = json.loads(row.parameters_schema_json or '{"type":"object","properties":{}}')
         except Exception:
             schema = {"type": "object", "properties": {}}
+        meta_url = row.url if (is_admin or not row.is_global) else ""
         catalog[row.name] = RegisteredTool(
             name=row.name,
             description=row.description or f"HTTP API tool {row.name}",
@@ -666,7 +740,7 @@ async def get_available_tools_for_user(
             source="http",
             require_confirm=row.require_confirm,
             is_global=row.is_global,
-            metadata={"id": row.id, "method": row.method, "url": row.url},
+            metadata={"id": row.id, "method": row.method, "url": meta_url},
         )
 
     # 3. MCP tools (global + user-owned)
@@ -741,7 +815,11 @@ async def get_available_tools_for_user(
         pol = policies.get(name)
         enabled = pol.enabled if pol is not None else True
         if pol is not None:
-            rt.require_confirm = pol.require_confirm
+            # Non-admins cannot downgrade require_confirm=True -> False on global tools
+            if rt.is_global and not is_admin:
+                rt.require_confirm = rt.require_confirm or pol.require_confirm
+            else:
+                rt.require_confirm = pol.require_confirm
         rt.metadata["enabled"] = enabled
         if not include_disabled and not enabled:
             continue
